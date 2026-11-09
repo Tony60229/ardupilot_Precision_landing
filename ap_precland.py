@@ -15,7 +15,8 @@ ArduPilot 視覺導引 Precision Landing — companion 觀測節點（參考 PX4
 模式（--mode）：
   sim   Gazebo Classic：UDP 5600 影像、直連 SITL SERIAL1 tcp:127.0.0.1:5762（或 --conn）、Gazebo 真值比對
         --sim-auto：自動 解鎖 → 起飛 → 飛到平台附近（可加入定位誤差）→ LAND → 量測降落誤差
-  real  實機：USB 相機（--cam-profile）/ RTSP 影像、serial 飛控；只送 LANDING_TARGET，不切換模式、不解鎖
+  real  實機：USB 相機（預設 camera_profiles/uhd4k_1280x720.json，或 --cam-profile）/ RTSP 影像（--rtsp）、serial 飛控；
+        只送 LANDING_TARGET，不切換模式、不解鎖、不改飛控參數
 
 紀錄：logs/plnd_YYYYmmdd_HHMMSS.csv，每幀一列（同一時間點）：
   影像ID、偵測結果、送出的 LANDING_TARGET、位置/目標位置、速度/目標速度、姿態/目標姿態、
@@ -24,8 +25,9 @@ ArduPilot 視覺導引 Precision Landing — companion 觀測節點（參考 PX4
 使用：
   python3 ap_precland.py --mode sim                       # 只觀測 + 送目標（在 MAVProxy 下 mode LAND）
   python3 ap_precland.py --mode sim --sim-auto            # 自動起飛 + 精準降落 + 誤差報告
-  python3 ap_precland.py --mode real --conn /dev/ttyACM0 --cam-profile camera_profiles/uhd4k_1280x720.json
+  python3 ap_precland.py --mode real --tag-sizes 0:0.75,1:0.15,2:0.03   # USB 相機 + /dev/ttyACM0
   python3 ap_precland.py --mode real --conn /dev/ttyACM0 --rtsp rtsp://...
+  加 --preview 顯示辨識畫面（十字線 + tag）；q 只關視窗，kill -USR1 <pid> 開 / 關，都不影響送 LANDING_TARGET
 """
 
 from __future__ import annotations
@@ -57,6 +59,7 @@ log = logging.getLogger("plnd")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SIM_PARAM_FILE = os.path.join(HERE, "params", "precland_mavlink.parm")
+DEFAULT_CAM_PROFILE = os.path.join(HERE, "camera_profiles", "uhd4k_1280x720.json")
 
 # ---------------------------------------------------------------------------
 # Config
@@ -79,6 +82,7 @@ class AppConfig:
     cam_dist: Tuple[float, ...] = ()       # 畸變係數（k1 k2 p1 p2 k3）；有值時偵測前先去畸變
     udp_port: int = 5600
     video_latency_s: float = 0.0           # 拍攝時間 = 取得時間 - 此值（sim 由真值估測）
+    plnd_lag_s: float = 0.0                # 校正檔實測的 拍攝 → 飛控收到；real 啟動時與飛控 PLND_LAG 比對
     max_video_backlog_s: float = 0.15      # 影像年齡（積壓 + 處理）超過此值就停止送 LANDING_TARGET（不用舊影像導引）
 
     # 相機內參（未給 fx 時以 FOV 計算；影像尺寸以實際影像為準）
@@ -96,7 +100,7 @@ class AppConfig:
     tag_min_margin: float = 30.0
     tag_min_px: float = 12.0               # 角點邊長小於此像素數不採用
     quad_decimate: float = 2.0
-    nthreads: int = 2
+    nthreads: int = 2                      # Orin 實測見 README 第 5 節
     hamming_bits: int = 1                  # 48h12 用 2 bits 需 ~4.5 GB 記憶體；1 bit 約 150 MB
 
     # MAVLink
@@ -111,6 +115,7 @@ class AppConfig:
 
     # Log / UI
     show_preview: bool = False
+    preview_hz: float = 15.0               # 預覽更新率上限（不影響偵測與送出）
     log_dir: str = os.path.join(HERE, "logs")
     rc_channels_logged: int = 8
     run_timeout_s: float = 0.0             # >0：超過即結束
@@ -134,7 +139,9 @@ class AppConfig:
 
 
 PRESETS = {
-    "real": dict(camera_source="rtsp"),
+    # source_system = 飛機 sysid：用 GCS 的 255 時，companion 的 heartbeat 會被飛控當成 GCS 還在線，遮蔽 GCS failsafe
+    # max_send_hz：限速看送出時間，負載抖動時連續兩幀可能相隔不到 25 ms；40 Hz 會丟掉 30 fps 相機約 14% 的量測
+    "real": dict(camera_source="rtsp", source_system=1, max_send_hz=100.0),
     "sim": dict(camera_source="udp", udp_port=5600, fov_horizontal_deg=math.degrees(1.3963),
                 conn="tcp:127.0.0.1:5762", sim_truth=True, video_latency_s=0.0),
 }
@@ -367,9 +374,12 @@ def load_camera_profile(path: str) -> dict:
     """camera_profiles/*.json（cam_test.py calib 產生）→ AppConfig 欄位"""
     with open(path, encoding="utf-8") as f:
         p = json.load(f)
+    if p.get("f_reliable") is False:
+        log.warning("校正檔 %s 的焦距未定案（%s）", os.path.basename(path), p.get("f_note", ""))
     return {"camera_source": "device", "cam_name": p["device_name"], "cam_width": p["width"], "cam_height": p["height"],
             "cam_fps": p["fps"], "cam_exposure": p.get("exposure"), "fx": p["fx"], "fy": p["fy"], "cx": p["cx"],
-            "cy": p["cy"], "cam_dist": tuple(p["dist"]), "video_latency_s": p.get("capture_to_host_s", 0.0)}
+            "cy": p["cy"], "cam_dist": tuple(p["dist"]), "video_latency_s": p.get("capture_to_host_s", 0.0),
+            "plnd_lag_s": p.get("plnd_lag_s", 0.0)}
 
 
 class UsbCamera:
@@ -382,8 +392,9 @@ class UsbCamera:
     """
 
     def __init__(self, device, width: int = 1280, height: int = 720, fps: int = 30, exposure: Optional[float] = None,
-                 remap=None):
+                 remap=None, name: str = ""):
         self.device, self.width, self.height, self.fps = device, width, height, fps
+        self.name = name                               # 有值時開啟失敗會依名稱重找（USB 重新列舉後編號會變）
         self.exposure, self.remap = exposure, remap
         self._lock = threading.Lock()
         self._frame, self._t, self._seq = None, 0.0, 0
@@ -445,6 +456,7 @@ class UsbCamera:
             if cap is None:
                 log.warning("相機開啟失敗：%s，1 s 後重試", self.device)
                 time.sleep(1.0)
+                self.device = (find_v4l2(self.name) if self.name else "") or self.device
                 continue
             log.info("相機 %s：%dx%d@%d MJPEG，曝光 %s", self.device, self.width, self.height, self.fps,
                      "自動" if self.exposure is None else self.exposure)
@@ -537,6 +549,7 @@ class TagMeas:
     p_cam: Optional[np.ndarray] = None     # 相機光軸座標下平台中心位置（m）
     yaw_cam: float = math.nan              # tag 在影像中的旋轉（rad）
     detect_ms: float = math.nan
+    corners: Optional[np.ndarray] = None   # 採用的 tag 四個角點（px）
 
 
 def make_detector(cfg: AppConfig):
@@ -586,9 +599,130 @@ class NestedTagDetector:
         R = np.asarray(r.pose_R, float)
         m.ok, m.tag_id, m.edge_px, m.margin = True, int(r.tag_id), edge, float(r.decision_margin)
         m.u, m.v = float(r.center[0]), float(r.center[1])
+        m.corners = np.asarray(r.corners, float)
         m.p_cam = p
         m.yaw_cam = math.atan2(R[1, 0], R[0, 0])
         return m
+
+
+# ---------------------------------------------------------------------------
+# 預覽畫面
+# ---------------------------------------------------------------------------
+
+
+def draw_overlay(img: np.ndarray, m: dict) -> None:
+    """畫在 BGR 影像上。十字線在主點：tag 中心壓在十字上 = 相機座標 x、y 為 0（與送出的值同一基準）"""
+    import cv2
+    h, w = img.shape[:2]
+    state = (0, 255, 0) if m["sent"] else (0, 255, 255) if m["ok"] else (0, 0, 255)
+
+    def line(a, b, color):
+        cv2.line(img, a, b, (0, 0, 0), 4, cv2.LINE_AA)          # 黑邊：亮 / 暗背景都看得到
+        cv2.line(img, a, b, color, 2, cv2.LINE_AA)
+
+    def text(s, org, color, scale=0.7):
+        cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, 2, cv2.LINE_AA)
+
+    c = int(round(m["cx"])), int(round(m["cy"]))
+    line((0, c[1]), (w, c[1]), (255, 255, 0))
+    line((c[0], 0), (c[0], h), (255, 255, 0))
+    if m["ok"]:
+        t = int(round(m["u"])), int(round(m["v"]))
+        cv2.polylines(img, [np.round(m["corners"]).astype(np.int32)], True, state, 2, cv2.LINE_AA)
+        line(c, t, state)
+        cv2.circle(img, t, 6, state, 2, cv2.LINE_AA)
+    # 機頭方向（依 cam_to_body，--cam-yaw 變更時跟著轉）
+    o = (w - 70, 70)
+    tip = int(o[0] + 45 * m["nose"][0]), int(o[1] + 45 * m["nose"][1])
+    cv2.arrowedLine(img, o, tip, (0, 0, 0), 5, cv2.LINE_AA, tipLength=0.3)
+    cv2.arrowedLine(img, o, tip, (255, 255, 255), 2, cv2.LINE_AA, tipLength=0.3)
+    text("NOSE", (w - 100, 145), (255, 255, 255), 0.6)
+
+    status = "SENDING" if m["sent"] else "TAG, NOT SENT" if m["ok"] else "NO TAG"
+    text(f"{m['mode']} {'ARMED' if m['armed'] else 'DISARMED'} | {status}", (12, 32), state)
+    if m["ok"]:
+        f, r, d = m["frd"]
+        text(f"ID{m['id']}  FWD {f:+.2f}  RIGHT {r:+.2f}  DOWN {d:.2f} m", (12, 64), state)
+    text(f"{m['fps']:.1f} fps  detect {m['detect_ms']:.0f} ms", (12, h - 14), (255, 255, 255), 0.6)
+
+
+def _preview_main(frame, meta, seq, lock, w: int, h: int, hz: float) -> None:
+    import multiprocessing
+    import cv2
+    signal.signal(signal.SIGINT, signal.SIG_IGN)            # Ctrl-C 由主行程處理
+    parent = multiprocessing.parent_process()
+    gray = np.frombuffer(frame, np.uint8).reshape(h, w)
+    raw = np.frombuffer(meta, np.uint8)
+    name = "precland preview (q: close window, landing keeps running)"
+    cv2.namedWindow(name, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(name, w, h)
+    img = np.zeros((h, w, 3), np.uint8)
+    cv2.imshow(name, img)
+    last, t_new, frozen = 0, time.monotonic(), False
+    wait_ms = max(1, int(500 / hz))
+    while parent is None or parent.is_alive():
+        if seq.value != last:
+            with lock:
+                last = seq.value
+                img = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+                m = json.loads(raw.tobytes().split(b"\0", 1)[0])
+            draw_overlay(img, m)
+            cv2.imshow(name, img)
+            t_new, frozen = time.monotonic(), False
+        elif not frozen and time.monotonic() - t_new > 1.0:   # 不顯示凍結的舊畫面當作現況
+            frozen = True
+            cv2.putText(img, "NO VIDEO", (w // 2 - 130, h // 2 - 30), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 0, 255), 4,
+                        cv2.LINE_AA)
+            cv2.imshow(name, img)
+        if cv2.waitKey(wait_ms) & 0xFF in (27, ord("q")) or cv2.getWindowProperty(name, cv2.WND_PROP_VISIBLE) < 1:
+            break
+    cv2.destroyAllWindows()
+
+
+class PreviewProcess:
+    """預覽視窗放在獨立行程，與送 LANDING_TARGET 的主迴圈隔離
+
+    - OpenCV 這裡是 Qt 後端：沒有 display 或 X 連線中斷時 Qt 會直接結束行程，try / except 接不到
+    - 視窗卡住（例如遠端桌面斷線）時主迴圈不會被拖住：push 拿不到鎖就跳過這幀，不等待
+    - 主行程每次只複製一幀灰階影像；彩色轉換、繪圖、顯示都在子行程
+    """
+
+    META_BYTES = 2048
+
+    def __init__(self, w: int, h: int, hz: float):
+        import multiprocessing
+        ctx = multiprocessing.get_context("spawn")
+        frame, meta = ctx.RawArray("B", w * h), ctx.RawArray("B", self.META_BYTES)
+        self.seq, self.lock = ctx.RawValue("Q", 0), ctx.Lock()
+        self.gray = np.frombuffer(frame, np.uint8).reshape(h, w)
+        self.raw = np.frombuffer(meta, np.uint8)
+        self.min_dt, self.last = 1.0 / hz, 0.0
+        self.proc = ctx.Process(target=_preview_main, args=(frame, meta, self.seq, self.lock, w, h, hz),
+                                name="preview", daemon=True)
+        self.proc.start()
+
+    def due(self) -> bool:
+        return time.monotonic() - self.last >= self.min_dt
+
+    def push(self, gray: np.ndarray, m: dict) -> None:
+        if not self.lock.acquire(block=False):
+            return
+        try:
+            b = np.frombuffer(json.dumps(m).encode(), np.uint8)
+            self.gray[:] = gray
+            self.raw[:b.size] = b
+            self.raw[b.size] = 0
+            self.seq.value += 1
+            self.last = time.monotonic()
+        finally:
+            self.lock.release()
+
+    def alive(self) -> bool:
+        return self.proc.is_alive()
+
+    def close(self) -> None:
+        self.proc.terminate()
 
 
 # ---------------------------------------------------------------------------
@@ -1087,6 +1221,20 @@ def ensure_precland_params(mav: MavLink, cfg: AppConfig) -> None:
     log.error("飛控重開後 PLND_TYPE 仍不是 1，LAND 會原地降落。請用 README 的指令重新啟動 SITL")
 
 
+def check_real_setup(mav: MavLink, cfg: AppConfig) -> None:
+    """real 起飛前檢查：只報告，不改飛控參數"""
+    lag = mav.get_param("PLND_LAG")
+    if lag is None:
+        log.warning("讀不到飛控 PLND_LAG，略過起飛前參數檢查")
+        return
+    if cfg.plnd_lag_s and abs(lag - cfg.plnd_lag_s) > 0.02:
+        log.warning("飛控 PLND_LAG = %.3f s，此相機實測 %.3f s：請載入 params/precland_real_uhd4k.parm", lag, cfg.plnd_lag_s)
+    else:
+        log.info("飛控 PLND_LAG = %.3f s", lag)
+    if all(mav.get_param(f"PLND_CAM_POS_{a}") == 0 for a in "XYZ"):
+        log.warning("飛控 PLND_CAM_POS_X/Y/Z 都是 0：請填入相機相對 IMU 的實測位置")
+
+
 class PrecisionLandApp:
     def __init__(self, cfg: AppConfig):
         self.cfg = cfg
@@ -1102,7 +1250,8 @@ class PrecisionLandApp:
                 if not cfg.fx:
                     raise SystemExit("有畸變係數但沒有 fx（請用 --cam-profile）")
                 remap = undistort_maps(cfg.fx, cfg.fy or cfg.fx, cfg.cx, cfg.cy, cfg.cam_dist, cfg.cam_width, cfg.cam_height)
-            self.cam = UsbCamera(dev, cfg.cam_width, cfg.cam_height, cfg.cam_fps, cfg.cam_exposure, remap)
+            self.cam = UsbCamera(dev, cfg.cam_width, cfg.cam_height, cfg.cam_fps, cfg.cam_exposure, remap,
+                                 name="" if cfg.device else cfg.cam_name)
         else:
             if not cfg.rtsp_url:
                 raise SystemExit("real 模式需指定 --cam-profile（USB 相機）或 --rtsp URL")
@@ -1117,9 +1266,54 @@ class PrecisionLandApp:
         self.stats = {"frames": 0, "detections": 0, "sent": 0}
         self.meas_err: List[Tuple[float, float, float]] = []   # (真值高度, 水平誤差, 垂直誤差)
         self._proc_delays: List[float] = []                    # 取得影像 → 送出 LANDING_TARGET（ms）
+        self.preview: Optional[PreviewProcess] = None
+        self.preview_on = cfg.show_preview
+        self._frame_times = deque(maxlen=30)
 
     def stop(self, *_):
         self.stop_event.set()
+
+    def toggle_preview(self, *_):
+        self.preview_on = not self.preview_on
+
+    def _update_preview(self, frame, det: TagMeas, sent: bool, K) -> None:
+        """預覽出任何問題都只關預覽，不可影響送 LANDING_TARGET"""
+        try:
+            if not self.preview_on:
+                if self.preview is not None:
+                    self.preview.close()
+                    self.preview = None
+                    log.info("預覽已關閉")
+                return
+            if self.preview is None:
+                if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+                    log.warning("沒有 DISPLAY，不開預覽（SSH 登入時先設 DISPLAY=:0 和 XAUTHORITY，或用 ssh -X）")
+                    self.preview_on = False
+                    return
+                h, w = frame.shape[:2]
+                self.preview = PreviewProcess(w, h, self.cfg.preview_hz)
+                log.info("預覽已開啟：q 只關視窗，kill -USR1 %d 開 / 關，降落導引不受影響", os.getpid())
+            if not self.preview.alive():
+                log.warning("預覽視窗已結束（代碼 %s），降落導引繼續；kill -USR1 %d 可重開",
+                            self.preview.proc.exitcode, os.getpid())
+                self.preview, self.preview_on = None, False
+                return
+            self._frame_times.append(time.monotonic())
+            if not self.preview.due():
+                return
+            n, dt = len(self._frame_times), self._frame_times[-1] - self._frame_times[0]
+            m = {"ok": det.ok, "sent": sent, "mode": self.mav.mode, "armed": bool(self.mav.armed),
+                 "cx": K[2], "cy": K[3], "nose": [float(v) for v in self.C_bc[0, :2]],
+                 "fps": (n - 1) / dt if dt > 0 else 0.0, "detect_ms": det.detect_ms}
+            if det.ok:
+                m.update({"id": det.tag_id, "u": det.u, "v": det.v, "corners": det.corners.tolist(),
+                          "frd": [float(v) for v in self.C_bc @ det.p_cam]})
+            self.preview.push(frame, m)
+        except Exception as e:  # noqa: BLE001
+            log.warning("預覽失敗，已關閉：%s", e)
+            if self.preview is not None:
+                self.preview.close()
+            self.preview, self.preview_on = None, False
 
     def intrinsics(self, w: int, h: int) -> Tuple[float, float, float, float]:
         c = self.cfg
@@ -1130,9 +1324,12 @@ class PrecisionLandApp:
     def run(self) -> dict:
         signal.signal(signal.SIGINT, self.stop)
         signal.signal(signal.SIGTERM, self.stop)
+        signal.signal(signal.SIGUSR1, self.toggle_preview)
         log.info("連線飛控 %s", self.cfg.conn)
         self.mav.start()
         ensure_precland_params(self.mav, self.cfg)
+        if self.cfg.mode == "real":
+            check_real_setup(self.mav, self.cfg)
         self.cam.start()
         if self.truth is not None:
             self.truth.init()
@@ -1173,6 +1370,7 @@ class PrecisionLandApp:
                 self.stats["max_backlog_s"] = max(self.stats.get("max_backlog_s", 0.0), backlog)
                 row = self._row_base(seq, t_arr, t_cap, det)
                 row["影像積壓_s"] = backlog
+                sent = False
                 if det.ok:
                     self.stats["detections"] += 1
                     p_body = self.C_bc @ det.p_cam
@@ -1183,7 +1381,6 @@ class PrecisionLandApp:
                     else:
                         send_vec, frame_id = p_body, MAV_FRAME_BODY_FRD
                     now = time.monotonic()
-                    sent = False
                     if now - last_send >= min_send_dt and not stale:
                         size = 2 * math.atan2(self.cfg.tag_sizes[det.tag_id] / 2, float(np.linalg.norm(det.p_cam)))
                         self.mav.send_landing_target(int(t_cap * 1e6), frame_id, send_vec, size)
@@ -1202,8 +1399,8 @@ class PrecisionLandApp:
                 elif self.truth is not None:
                     self._truth_compare(row, t_cap, t_arr, det, None)
                 self.logger.write(row)
-                if self.cfg.show_preview:
-                    self._draw(frame, det)
+                if self.preview_on or self.preview is not None:
+                    self._update_preview(frame, det, sent, K)
                 if time.monotonic() - last_print > 2.0:
                     last_print = time.monotonic()
                     log.info("模式 %-7s 解鎖 %d | 影像 %d 偵測 %d 送出 %d | %s",
@@ -1212,6 +1409,8 @@ class PrecisionLandApp:
                              f"ID {det.tag_id} cam=({det.p_cam[0]:+.3f},{det.p_cam[1]:+.3f},{det.p_cam[2]:.3f})"
                              if det.ok else "未偵測")
         finally:
+            if self.preview is not None:
+                self.preview.close()
             self.cam.stop()
             summary = self._finish()
             self.mav.stop()
@@ -1319,17 +1518,6 @@ class PrecisionLandApp:
                           if isinstance(o, np.ndarray) else str(o))
         return summary
 
-    def _draw(self, gray, det: TagMeas) -> None:
-        import cv2
-        img = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
-        if det.ok:
-            cv2.circle(img, (int(det.u), int(det.v)), 8, (0, 0, 255), 2)
-            cv2.putText(img, f"ID{det.tag_id} {det.p_cam[0]:+.2f},{det.p_cam[1]:+.2f},{det.p_cam[2]:.2f}m",
-                        (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
-        cv2.imshow("precland", img)
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            self.stop_event.set()
-
 
 # ---------------------------------------------------------------------------
 # CLI
@@ -1343,7 +1531,8 @@ def build_config_from_args(argv=None) -> AppConfig:
     p.add_argument("--baud", type=int)
     p.add_argument("--rtsp", help="real：RTSP URL")
     p.add_argument("--camera", choices=("udp", "rtsp", "device"))
-    p.add_argument("--cam-profile", help="USB 相機校正檔（camera_profiles/*.json）：解析度、內參、畸變、延遲")
+    p.add_argument("--cam-profile", help="USB 相機校正檔（camera_profiles/*.json）：解析度、內參、畸變、延遲。"
+                                         "real 未指定 --rtsp 時預設 camera_profiles/uhd4k_1280x720.json")
     p.add_argument("--device", help="USB 相機 /dev/videoN（預設依 profile 內的名稱尋找）")
     p.add_argument("--exposure", type=float, help="USB 相機手動曝光（100 µs 單位，預設自動）")
     p.add_argument("--cam-yaw", type=float, default=0.0,
@@ -1356,7 +1545,10 @@ def build_config_from_args(argv=None) -> AppConfig:
     p.add_argument("--video-latency", type=float, help="影像延遲 s（拍攝→取得）")
     p.add_argument("--frame", choices=("body", "local"), help="LANDING_TARGET 座標系")
     p.add_argument("--decimate", type=float, help="AprilTag quad_decimate")
-    p.add_argument("--preview", action="store_true")
+    p.add_argument("--nthreads", type=int, help="AprilTag 執行緒數")
+    p.add_argument("--sysid", type=int, help="飛機 SYSID_THISMAV（real 預設 1；companion 用同一個 sysid）")
+    p.add_argument("--preview", action="store_true",
+                   help="顯示辨識畫面（十字線、tag、機頭方向）。q 只關視窗；kill -USR1 <pid> 開 / 關；不加此參數就不耗算力")
     p.add_argument("--log-dir")
     p.add_argument("--timeout", type=float, help="整體執行時間上限 s")
     p.add_argument("--sim-auto", action="store_true", help="sim：自動起飛 + 精準降落 + 誤差報告")
@@ -1368,6 +1560,8 @@ def build_config_from_args(argv=None) -> AppConfig:
     a = p.parse_args(argv)
 
     cfg = replace(AppConfig(mode=a.mode), **PRESETS[a.mode])
+    if a.mode == "real" and not (a.cam_profile or a.rtsp or a.camera):
+        a.cam_profile = DEFAULT_CAM_PROFILE
     if a.cam_profile:
         cfg = replace(cfg, **load_camera_profile(a.cam_profile))
     if a.cam_yaw:
@@ -1379,11 +1573,15 @@ def build_config_from_args(argv=None) -> AppConfig:
     upd = {"device": a.device, "cam_exposure": a.exposure,
            "conn": a.conn, "baud": a.baud, "rtsp_url": a.rtsp, "camera_source": a.camera, "udp_port": a.udp_port,
            "fov_horizontal_deg": a.fov_h, "fx": a.fx, "fy": a.fy, "cx": a.cx, "cy": a.cy,
-           "video_latency_s": a.video_latency, "send_frame": a.frame, "quad_decimate": a.decimate,
+           "video_latency_s": a.video_latency, "send_frame": a.frame, "quad_decimate": a.decimate, "nthreads": a.nthreads,
            "log_dir": a.log_dir, "run_timeout_s": a.timeout, "sim_takeoff_alt_m": a.takeoff_alt,
            "sim_approach_err_m": a.approach_err, "sim_approach_yaw_deg": a.approach_yaw, "sim_seed": a.seed,
            "result_json": a.result_json}
     cfg = replace(cfg, **{k: v for k, v in upd.items() if v is not None})
+    if a.sysid is not None:
+        cfg = replace(cfg, target_system=a.sysid, source_system=a.sysid)
+    if cfg.mode == "real" and not a.tag_sizes:
+        log.warning("未指定 --tag-sizes，使用模擬平台尺寸 %s：水平位置與距離都和 tag 邊長成正比，實飛請填實量值", cfg.tag_sizes)
     if a.preview:
         cfg = replace(cfg, show_preview=True)
     if a.sim_auto:
@@ -1394,10 +1592,10 @@ def build_config_from_args(argv=None) -> AppConfig:
 
 
 def main(argv=None) -> int:
-    cfg = build_config_from_args(argv)
-    os.makedirs(cfg.log_dir, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.StreamHandler(sys.stdout)])
+    cfg = build_config_from_args(argv)
+    os.makedirs(cfg.log_dir, exist_ok=True)
     app = PrecisionLandApp(cfg)
     summary = app.run()
     res = summary.get("result") or {}

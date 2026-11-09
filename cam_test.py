@@ -9,6 +9,9 @@ USB 相機實測工具：相機固定對著螢幕，由螢幕顯示測試圖案�
   python3 cam_test.py tag --profile camera_profiles/uhd4k_1280x720.json     # tag 大小 vs 偵測率 / 抖動
   python3 cam_test.py grid --profile camera_profiles/uhd4k_1280x720.json    # 已知位移 vs 量測（水平定位誤差）
   python3 cam_test.py e2e --profile camera_profiles/uhd4k_1280x720.json     # 螢幕 → ap_precland → 飛控收到
+  python3 cam_test.py pipeline --profile camera_profiles/uhd4k_1280x720.json  # 各階段耗時 / AprilTag 執行緒與 decimate 比較
+  python3 cam_test.py focal --distance-mm 400 --profile camera_profiles/uhd4k_1280x720.json  # 相機不動：尺量距離定 f
+  python3 cam_test.py refit --f 746 --profile camera_profiles/uhd4k_1280x720.json --pts logs/camtest/calib_pts_*.npz  # 固定 f 重算主點與畸變
 
 結果存在 logs/camtest/*.json。全螢幕測試中按 Esc 或 q 中止。
 """
@@ -22,12 +25,15 @@ import os
 import random
 import re
 import subprocess
+import sys
 import threading
 import time
 from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
+
+from dataclasses import replace
 
 from ap_precland import AppConfig, HERE, NestedTagDetector, UsbCamera, find_v4l2, undistort_maps
 
@@ -60,6 +66,10 @@ class Screen:
         out = subprocess.run(["xrandr"], capture_output=True, text=True).stdout
         m = re.search(r"current (\d+) x (\d+)", out)
         self.w, self.h = int(m.group(1)), int(m.group(2))
+        hz = re.search(r"([\d.]+)\*", out)
+        self.hz = float(hz.group(1)) if hz else 0.0
+        mm = re.search(r"(\d+)mm x (\d+)mm", out)
+        self.mm_per_px = int(mm.group(1)) / self.w if mm else 0.0     # EDID 螢幕實體寬度
         cv2.namedWindow(WIN, cv2.WINDOW_NORMAL | cv2.WINDOW_FREERATIO | cv2.WINDOW_GUI_NORMAL)
         cv2.setWindowProperty(WIN, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
         self.show(np.zeros((self.h, self.w), np.uint8))
@@ -213,6 +223,8 @@ def run_latency(dev, size, fps, flips, exposure, screen: Screen) -> Optional[dic
 
 def fmt_lat(r: dict) -> str:
     d = r["decoded_ms"]
+    if d is None:                                       # 曝光太短 / 太暗：一次都沒解出
+        return f"{r['size']:>10} exp={str(r['exposure']):>5} {r['fps']:5.1f} fps | 看到   0/{r['flips']:3d}"
     c = r["first_change_ms"] or {"median": float("nan")}
     return (f"{r['size']:>10} exp={str(r['exposure']):>5} {r['fps']:5.1f} fps | 看到 {r['seen']:3d}/{r['flips']:3d} | "
             f"解出 ID：min {d['min']:5.1f} 中位 {d['median']:5.1f} 平均 {d['mean']:5.1f} p95 {d['p95']:5.1f} max {d['max']:5.1f} ms | "
@@ -241,7 +253,7 @@ def cmd_latency(a):
                 print(fmt_lat(r), flush=True)
     finally:
         screen.close()
-    print("結果：", save_json("latency", {"device": dev, "screen": [screen.w, screen.h], "runs": out}))
+    print("結果：", save_json("latency", {"device": dev, "screen": [screen.w, screen.h], "screen_hz": screen.hz, "runs": out}))
 
 
 
@@ -423,8 +435,9 @@ def write_profile(size, fps, exposure, sets, path) -> dict:
     if os.path.exists(path):
         old = load_prof(path)
         prof["capture_to_host_s"] = old.get("capture_to_host_s", 0.0)
-        if "latency_note" in old:
-            prof["latency_note"] = old["latency_note"]
+        for k in ("latency_note", "plnd_lag_s"):
+            if k in old:
+                prof[k] = old[k]
     with open(path, "w", encoding="utf-8") as fp:
         json.dump(prof, fp, indent=1, ensure_ascii=False)
     return prof
@@ -621,10 +634,14 @@ def cmd_e2e(a):
     port = a.port
     fc = mavutil.mavlink_connection(f"tcpin:127.0.0.1:{port}", source_system=1, source_component=1)
     log_dir = os.path.join(OUT_DIR, "e2e_logs")
-    cmd = ["python3", os.path.join(HERE, "ap_precland.py"), "--mode", "real", "--conn", f"tcp:127.0.0.1:{port}",
+    cmd = [sys.executable, os.path.join(HERE, "ap_precland.py"), "--mode", "real", "--conn", f"tcp:127.0.0.1:{port}",
            "--cam-profile", a.profile, "--log-dir", log_dir, "--tag-sizes", "0:0.75,1:0.15,2:0.03"]
+    if a.nthreads:
+        cmd += ["--nthreads", str(a.nthreads)]
     if a.exposure is not None:
         cmd += ["--exposure", str(a.exposure)]
+    if a.preview:
+        cmd += ["--preview"]
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     rx: List[Tuple[float, float, float, float, int, int, int, float]] = []
     stop = threading.Event()
@@ -643,11 +660,12 @@ def cmd_e2e(a):
 
     th = threading.Thread(target=fc_loop, daemon=True)
     th.start()
-    screen = Screen()
-    xs = (screen.w // 2 - a.step, screen.w // 2 + a.step)
-    pages = [tag_page(screen.w, screen.h, a.side, x, screen.h // 2 + 40) for x in xs]
+    screen = None
     flips, cur = [], 0
     try:
+        screen = Screen()
+        xs = (screen.w // 2 - a.step, screen.w // 2 + a.step)
+        pages = [tag_page(screen.w, screen.h, a.side, x, a.tag_y or screen.h // 2 + 40) for x in xs]
         screen.show(pages[0])
         t0 = time.monotonic()
         while not rx and time.monotonic() - t0 < 40:
@@ -667,9 +685,13 @@ def cmd_e2e(a):
     finally:
         stop.set()
         th.join(1.0)
-        screen.close()
+        if screen is not None:
+            screen.close()
         proc.terminate()
-        proc.wait(5)
+        try:
+            proc.wait(30)                               # 結束時要寫 xlsx，高負載下超過 5 s
+        except subprocess.TimeoutExpired:
+            proc.kill()
     r = np.array([x[:4] for x in rx])
     t, y = r[:, 0], r[:, 2]
     mid = (np.percentile(y, 10) + np.percentile(y, 90)) / 2
@@ -688,7 +710,8 @@ def cmd_e2e(a):
            "msg_rate_hz": float(1 / np.mean(dt)), "msg_gap_max_ms": float(dt.max() * 1000),
            "frame": int(rx[-1][4]), "position_valid": int(rx[-1][5]), "type": int(rx[-1][6]),
            "y_when_left": float(np.median(lo)), "y_when_right": float(np.median(hi)),
-           "x_median": float(np.median(r[:, 1])), "z_median": float(np.median(r[:, 3])), "distance": float(rx[-1][7])}
+           "x_median": float(np.median(r[:, 1])), "z_median": float(np.median(r[:, 3])), "distance": float(rx[-1][7]),
+           "screen_hz": screen.hz, "nthreads": a.nthreads}
     print(f"螢幕 → 飛控收到：看到 {out['seen']}/{out['flips']} min {out['min']:.1f} 中位 {out['median']:.1f} 平均 {out['mean']:.1f} "
           f"p95 {out['p95']:.1f} max {out['max']:.1f} ms | {out['msg_rate_hz']:.1f} Hz，最大間隔 {out['msg_gap_max_ms']:.0f} ms")
     print(f"訊息：frame {out['frame']} valid {out['position_valid']} type {out['type']} | tag 在左 y={out['y_when_left']:+.3f} "
@@ -712,7 +735,7 @@ def fit_multi_pose(views, size) -> dict:
 
 
 
-def fit_per_group(sets, size, min_pts: int = 80, f0: float = 0.8) -> dict:
+def fit_per_group(sets, size, min_pts: int = 80, f0: float = 0.8, f_fixed: float = 0.0) -> dict:
     """每個顯示位置當成一個獨立視角（各有自己的姿態），不需假設相機靜止；相機姿態真的有變化時 f 才可觀測
     sets = [(obj, pix, grp), ...]"""
     w, h = size
@@ -723,8 +746,11 @@ def fit_per_group(sets, size, min_pts: int = 80, f0: float = 0.8) -> dict:
             if k.sum() >= min_pts:
                 objs.append(np.c_[obj[k] / 1000.0, np.zeros(k.sum())].astype(np.float32))
                 pixs.append(pix[k].astype(np.float32).reshape(-1, 1, 2))
-    K0 = np.array([[f0 * w, 0, w / 2], [0, f0 * w, h / 2], [0, 0, 1.0]])
+    f = f_fixed or f0 * w
+    K0 = np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1.0]])
     flags = cv2.CALIB_USE_INTRINSIC_GUESS | cv2.CALIB_FIX_ASPECT_RATIO
+    if f_fixed:
+        flags |= cv2.CALIB_FIX_FOCAL_LENGTH
     crit = (cv2.TERM_CRITERIA_COUNT + cv2.TERM_CRITERIA_EPS, 3000, 1e-9)    # 預設 30 次迭代在此資料不會收斂
     rms, K, dist, rv, tv, sd, _, per = cv2.calibrateCameraExtended(objs, pixs, (w, h), K0, None, flags=flags, criteria=crit)
     tilts = [float(np.degrees(np.arccos(np.clip(cv2.Rodrigues(r)[0][2, 2], -1, 1)))) for r in rv]
@@ -794,9 +820,113 @@ def cmd_calib(a):
               f"（無畸變 {ft['no_dist_rms_px']:.3f}，保留組 {ft['holdout_rms_px']:.3f}）"
               f" k={np.round(ft['dist'], 4).tolist()}", flush=True)
     print("結果：", save_json(f"calib_{a.size}", {"size": size, "fits": fits}))
-    path = os.path.join(HERE, "camera_profiles", f"uhd4k_{a.size}.json")
+    path = a.out or os.path.join(HERE, "camera_profiles", f"uhd4k_{a.size}.json")
+    if not a.out and os.path.exists(path) and load_prof(path).get("f_reliable"):
+        print(f"{path} 的 f 已定案，單一姿態的 f 不可靠，不覆寫；點已存在 {OUT_DIR}，要更新主點 / 畸變請用 refit，或用 --out 另存")
+        return
     prof = write_profile(size, a.fps, a.exposure, raw_runs, path)
     print(f"校正檔 {path}：f {prof['fx']:.1f} c=({prof['cx']:.1f},{prof['cy']:.1f}) RMS {prof['rms_px']:.3f} px")
+
+
+def cmd_refit(a):
+    """f 由 focal（尺量）定案後，用 calib 存下的點重新擬合主點與畸變；f 與畸變係數要成對使用"""
+    prof = load_prof(a.profile)
+    size = (prof["width"], prof["height"])
+    sets = []
+    for path in a.pts:
+        z = np.load(path)
+        sets.append((z["obj"], z["pix"], z["grp"]))
+    r = fit_per_group(sets, size, f_fixed=a.f)
+    prof.update({k: r[k] for k in ("fx", "fy", "cx", "cy", "dist", "rms_px", "views", "tilt_range_deg")})
+    prof.update({"method": "per-view joint, f 由尺量距離定案", "f_reliable": True, "f_note": a.note,
+                 "created": f"{datetime.datetime.now():%Y-%m-%d %H:%M}"})
+    with open(a.profile, "w", encoding="utf-8") as fp:
+        json.dump(prof, fp, indent=1, ensure_ascii=False)
+    print(f"{a.profile}：f {r['fx']:.1f} c=({r['cx']:.2f},{r['cy']:.2f}) 統計 sd ({r['sd_cx']:.2f},{r['sd_cy']:.2f}) "
+          f"RMS {r['rms_px']:.3f} px，{r['views']} 視角 k={np.round(r['dist'], 4).tolist()}")
+
+
+def stats_ms(v) -> dict:
+    v = np.asarray(v, float)
+    return {"median": float(np.median(v)), "p95": float(np.percentile(v, 95)), "max": float(v.max())}
+
+
+def cmd_pipeline(a):
+    """各階段耗時：驅動時間戳 → 取得（USB 傳輸）、MJPEG 解碼、去畸變、AprilTag（不同 nthreads / decimate）"""
+    dev = a.device or find_camera()
+    prof = load_prof(a.profile)
+    size = (prof["width"], prof["height"])
+    K = (prof["fx"], prof["fy"], prof["cx"], prof["cy"])
+    maps = undistort_maps(*K, prof["dist"], *size)
+    screen = Screen()
+    screen.show(tag_page(screen.w, screen.h, a.side, screen.w // 2, screen.h // 2))
+    screen.pump(0.5)
+    cap = UsbCamera(dev, size[0], size[1], prof["fps"], prof.get("exposure"))._open()
+    if cap is None:
+        raise SystemExit("相機開啟失敗")
+    usb, dec, rmp, t_arr, frames = [], [], [], [], []
+    for i in range(a.frames + 30):
+        ok, raw = cap.read()
+        now = time.monotonic()
+        t_buf = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+        t0 = time.perf_counter()
+        g = cv2.imdecode(raw.reshape(-1), cv2.IMREAD_GRAYSCALE)
+        t1 = time.perf_counter()
+        u = cv2.remap(g, maps[0], maps[1], cv2.INTER_LINEAR)
+        t2 = time.perf_counter()
+        if i >= 30:                                     # 前 30 幀：自動曝光穩定
+            usb.append((now - t_buf) * 1000)
+            dec.append((t1 - t0) * 1000)
+            rmp.append((t2 - t1) * 1000)
+            t_arr.append(now)
+            frames.append(u)
+        cv2.waitKey(1)
+    cap.release()
+    screen.close()
+    out = {"size": size, "fps": float((len(t_arr) - 1) / (t_arr[-1] - t_arr[0])), "buf_to_read_ms": stats_ms(usb),
+           "decode_ms": stats_ms(dec), "remap_ms": stats_ms(rmp), "detect": []}
+    print(f"{size[0]}x{size[1]} {out['fps']:.1f} fps | 驅動時間戳 → 取得 中位 {out['buf_to_read_ms']['median']:.1f} ms | "
+          f"解碼 {out['decode_ms']['median']:.1f} ms | 去畸變 {out['remap_ms']['median']:.1f} ms")
+    for dc in a.decimates:
+        for nt in a.threads:
+            det = NestedTagDetector(replace(AppConfig(), nthreads=nt, quad_decimate=dc))
+            res = [det.detect(f, K) for f in frames]
+            ms = [m.detect_ms for m in res]
+            row = {"nthreads": nt, "decimate": dc, "ok": sum(m.ok for m in res), "n": len(res), **stats_ms(ms)}
+            out["detect"].append(row)
+            print(f"  decimate {dc:g} nthreads {nt}：偵測 中位 {row['median']:5.1f} p95 {row['p95']:5.1f} max {row['max']:5.1f} ms，"
+                  f"解出 {row['ok']}/{row['n']}", flush=True)
+    print("結果：", save_json("pipeline", out))
+
+
+def cmd_focal(a):
+    """相機不動定 f：螢幕上已知實體大小的 tag，加上尺量的鏡頭到螢幕距離（f = Z x 影像像素 / 實體長度）"""
+    dev = a.device or find_camera()
+    prof = load_prof(a.profile)
+    size = (prof["width"], prof["height"])
+    K = (prof["fx"], prof["fy"], prof["cx"], prof["cy"])
+    maps = undistort_maps(*K, prof["dist"], *size)
+    screen = Screen()
+    mm_px = a.screen_mm / screen.w if a.screen_mm else screen.mm_per_px
+    if not mm_px:
+        raise SystemExit("讀不到螢幕實體寬度，請用 --screen-mm 指定")
+    cam = UsbCamera(dev, size[0], size[1], prof["fps"], prof.get("exposure"), maps)
+    cam.start()
+    det = NestedTagDetector(AppConfig())
+    edges = []
+    try:
+        screen.show(tag_page(screen.w, screen.h, a.side, screen.w // 2, screen.h // 2))
+        screen.pump(2.0)
+        edges = [m.edge_px for m in (det.detect(f, K) for f in grab_frames(cam, screen, 30)) if m.ok and m.tag_id == 0]
+    finally:
+        cam.stop()
+        screen.close()
+    if not edges:
+        raise SystemExit("沒有解出 ID 0")
+    edge_mm = a.side * a.edge_ratio * mm_px
+    f = a.distance_mm * float(np.median(edges)) / edge_mm
+    print(f"ID0 影像邊長 {np.median(edges):.2f} px，實體 {edge_mm:.1f} mm，距離 {a.distance_mm:.0f} mm → f = {f:.1f}（校正檔 {prof['fx']:.1f}）")
+    print("結果：", save_json("focal", {"f": f, "edge_px": float(np.median(edges)), "edge_mm": edge_mm, "distance_mm": a.distance_mm}))
 
 
 def main():
@@ -819,6 +949,7 @@ def main():
     p.add_argument("--shifts", type=int, default=4)
     p.add_argument("--multi", action="store_true", help="相機可移動時用：多姿態完整校正")
     p.add_argument("--views", type=int, default=8)
+    p.add_argument("--out", help="校正檔輸出路徑（預設覆寫 camera_profiles/uhd4k_<size>.json）")
     p.set_defaults(func=cmd_calib)
     p = sub.add_parser("drift")
     p.add_argument("--size", default="1280x720")
@@ -844,7 +975,30 @@ def main():
     p.add_argument("--port", type=int, default=5790)
     p.add_argument("--side", type=int, default=400)
     p.add_argument("--step", type=int, default=300, help="tag 左右跳動距離（螢幕像素）")
+    p.add_argument("--nthreads", type=int)
+    p.add_argument("--preview", action="store_true", help="同時開 ap_precland 預覽（量預覽對延遲的影響）")
+    p.add_argument("--tag-y", type=int, help="tag 中心的螢幕 y（--preview 時移到視窗蓋不到的位置）")
     p.set_defaults(func=cmd_e2e)
+    p = sub.add_parser("pipeline")
+    p.add_argument("--profile", required=True)
+    p.add_argument("--frames", type=int, default=150)
+    p.add_argument("--side", type=int, default=900)
+    p.add_argument("--threads", type=int, nargs="+", default=[1, 2, 3, 4])
+    p.add_argument("--decimates", type=float, nargs="+", default=[2.0, 1.0])
+    p.set_defaults(func=cmd_pipeline)
+    p = sub.add_parser("refit")
+    p.add_argument("--profile", required=True)
+    p.add_argument("--f", type=float, required=True, help="focal 得到的焦距")
+    p.add_argument("--pts", nargs="+", required=True, help="logs/camtest/calib_pts_*.npz")
+    p.add_argument("--note", default="", help="寫入校正檔 f_note")
+    p.set_defaults(func=cmd_refit)
+    p = sub.add_parser("focal")
+    p.add_argument("--profile", required=True)
+    p.add_argument("--distance-mm", type=float, required=True, help="鏡頭到螢幕面距離（尺量）")
+    p.add_argument("--screen-mm", type=float, help="螢幕顯示區實體寬度（預設讀 EDID）")
+    p.add_argument("--side", type=int, default=900)
+    p.add_argument("--edge-ratio", type=float, default=0.5, help="ID0 偵測邊長 / 圖檔全寬")
+    p.set_defaults(func=cmd_focal)
     p = sub.add_parser("grid")
     p.add_argument("--size", default="1280x720")
     p.add_argument("--fps", type=int, default=30)

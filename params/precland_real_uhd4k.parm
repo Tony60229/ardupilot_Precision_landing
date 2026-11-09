@@ -4,10 +4,10 @@
 PLND_ENABLED     1
 PLND_TYPE        1        # MAVLink
 PLND_EST_TYPE    1        # Kalman filter
-PLND_LAG         0.05     # 拍攝→飛控收到。VM 內實測區間 0.03~0.063；換 companion 後要用 cam_test.py e2e 重測
-PLND_CAM_POS_X   0.0      # ★ 必改：相機相對 IMU（FRD, m），用尺量
+PLND_LAG         0.05     # 拍攝→飛控收到。Orin 15W 推算 0.040（戶外短曝光）~0.056（室內自動曝光）；換電腦 / 電源模式後用 cam_test.py e2e 重測
+PLND_CAM_POS_X   0.2      # ★ 必改：相機相對 IMU（FRD, m），用尺量
 PLND_CAM_POS_Y   0.0      # ★ 必改
-PLND_CAM_POS_Z   0.0      # ★ 必改
+PLND_CAM_POS_Z   0.04      # ★ 必改
 PLND_LAND_OFS_X  0
 PLND_LAND_OFS_Y  0
 PLND_XY_DIST_MAX 1.0      # 水平誤差大於此值時暫停下降（m）
