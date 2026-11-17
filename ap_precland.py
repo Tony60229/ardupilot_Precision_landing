@@ -36,6 +36,7 @@ import argparse
 import bisect
 import csv
 import datetime
+import glob
 import json
 import logging
 import math
@@ -60,6 +61,14 @@ log = logging.getLogger("plnd")
 HERE = os.path.dirname(os.path.abspath(__file__))
 SIM_PARAM_FILE = os.path.join(HERE, "params", "precland_mavlink.parm")
 DEFAULT_CAM_PROFILE = os.path.join(HERE, "camera_profiles", "uhd4k_1280x720.json")
+PICAM_CAM_PROFILE = os.path.join(HERE, "camera_profiles", "imx219_1280x960.json")   # Pi MIPI 相機（Camera Module v2）
+
+
+def default_cam_profile() -> str:
+    """沒接 USB 相機（UHD4K）、有 MIPI 相機校正檔時用 MIPI；否則用 USB"""
+    if not find_v4l2("UHD4K") and os.path.exists(PICAM_CAM_PROFILE) and glob.glob("/sys/bus/i2c/drivers/imx219/*-0010"):
+        return PICAM_CAM_PROFILE
+    return DEFAULT_CAM_PROFILE
 
 # ---------------------------------------------------------------------------
 # Config
@@ -71,7 +80,7 @@ class AppConfig:
     mode: str = "real"
 
     # 影像
-    camera_source: str = "rtsp"            # udp | rtsp | device
+    camera_source: str = "rtsp"            # udp | rtsp | device（USB V4L2）| picam（Pi MIPI，Picamera2）
     rtsp_url: str = ""
     device: str = ""                       # /dev/videoN；空白 = 依 cam_name 尋找
     cam_name: str = "UHD4K"
@@ -80,6 +89,9 @@ class AppConfig:
     cam_fps: int = 30
     cam_exposure: Optional[float] = None   # 手動曝光（單位 100 µs）；None = 自動
     cam_dist: Tuple[float, ...] = ()       # 畸變係數（k1 k2 p1 p2 k3）；有值時偵測前先去畸變
+    cam_ae_mode: str = "short"             # MIPI 自動曝光：short（先加增益、少拖影）| normal | long
+    cam_metering: str = "centre"           # MIPI 測光：centre | spot | matrix
+    tag_ae: bool = True                    # MIPI：依 tag 本身亮度微調曝光補償（陽光下白色平台過曝 / 平台在陰影）
     udp_port: int = 5600
     video_latency_s: float = 0.0           # 拍攝時間 = 取得時間 - 此值（sim 由真值估測）
     plnd_lag_s: float = 0.0                # 校正檔實測的 拍攝 → 飛控收到；real 啟動時與飛控 PLND_LAG 比對
@@ -104,7 +116,7 @@ class AppConfig:
     hamming_bits: int = 1                  # 48h12 用 2 bits 需 ~4.5 GB 記憶體；1 bit 約 150 MB
 
     # MAVLink
-    conn: str = "/dev/ttyACM0"
+    conn: str = "auto"                     # auto：/dev/serial/by-id/usb-ArduPilot_*-if00（重新連線後名稱不變），找不到才用 /dev/ttyACM*
     baud: int = 921600
     source_system: int = 255
     source_component: int = 191            # MAV_COMP_ID_ONBOARD_COMPUTER
@@ -376,10 +388,11 @@ def load_camera_profile(path: str) -> dict:
         p = json.load(f)
     if p.get("f_reliable") is False:
         log.warning("校正檔 %s 的焦距未定案（%s）", os.path.basename(path), p.get("f_note", ""))
-    return {"camera_source": "device", "cam_name": p["device_name"], "cam_width": p["width"], "cam_height": p["height"],
+    return {"camera_source": "picam" if p.get("backend") == "picamera2" else "device", "cam_name": p["device_name"], "cam_width": p["width"], "cam_height": p["height"],
             "cam_fps": p["fps"], "cam_exposure": p.get("exposure"), "fx": p["fx"], "fy": p["fy"], "cx": p["cx"],
             "cy": p["cy"], "cam_dist": tuple(p["dist"]), "video_latency_s": p.get("capture_to_host_s", 0.0),
-            "plnd_lag_s": p.get("plnd_lag_s", 0.0)}
+            "plnd_lag_s": p.get("plnd_lag_s", 0.0),
+            **{k: p[k] for k in ("nthreads", "quad_decimate") if k in p}}   # 選填：此相機實測較佳的 AprilTag 設定
 
 
 class UsbCamera:
@@ -392,8 +405,9 @@ class UsbCamera:
     """
 
     def __init__(self, device, width: int = 1280, height: int = 720, fps: int = 30, exposure: Optional[float] = None,
-                 remap=None, name: str = ""):
+                 remap=None, name: str = "", fourcc: str = "MJPG"):
         self.device, self.width, self.height, self.fps = device, width, height, fps
+        self.fourcc = fourcc.upper()                   # MJPG：解碼成灰階；YUYV：未壓縮，直接取 Y（亮度）通道
         self.name = name                               # 有值時開啟失敗會依名稱重找（USB 重新列舉後編號會變）
         self.exposure, self.remap = exposure, remap
         self._lock = threading.Lock()
@@ -432,7 +446,7 @@ class UsbCamera:
         cap = cv2.VideoCapture(self.device, cv2.CAP_V4L2)
         if not cap.isOpened():
             return None
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self.fourcc))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
         cap.set(cv2.CAP_PROP_FPS, self.fps)
@@ -458,7 +472,7 @@ class UsbCamera:
                 time.sleep(1.0)
                 self.device = (find_v4l2(self.name) if self.name else "") or self.device
                 continue
-            log.info("相機 %s：%dx%d@%d MJPEG，曝光 %s", self.device, self.width, self.height, self.fps,
+            log.info("相機 %s：%dx%d@%d %s，曝光 %s", self.device, self.width, self.height, self.fps, self.fourcc,
                      "自動" if self.exposure is None else self.exposure)
             self._base.clear()
             while self._running.is_set():
@@ -476,8 +490,12 @@ class UsbCamera:
                 if backlog > 1.5 / self.fps:            # 佇列裡是舊幀：不解碼，盡快讀到最新一幀
                     self.skipped += 1
                     continue
-                g = cv2.imdecode(raw.reshape(-1), cv2.IMREAD_GRAYSCALE)
-                if g is None:                           # USB 傳輸錯誤造成的壞 JPEG
+                if self.fourcc == "YUYV":                # Y0 U Y1 V：偶數位元組就是灰階
+                    g = raw.reshape(-1)[0::2].reshape(self.height, self.width) \
+                        if raw.size == self.width * self.height * 2 else None
+                else:
+                    g = cv2.imdecode(raw.reshape(-1), cv2.IMREAD_GRAYSCALE)
+                if g is None:                           # USB 傳輸錯誤造成的壞 JPEG / 不完整的幀
                     self.skipped += 1
                     continue
                 if self.remap is not None:
@@ -485,6 +503,214 @@ class UsbCamera:
                 with self._lock:
                     self._frame, self._t, self._t_buf, self._seq = g, now, t_buf, self._seq + 1
             cap.release()
+
+
+class PiCamera:
+    """Raspberry Pi MIPI CSI 相機（libcamera / Picamera2），回傳灰階；介面同 UsbCamera
+
+    - 輸出 YUV420，灰階 = Y 平面直接取用：不用解碼（USB MJPEG 解碼約 6 ms）
+    - 色彩空間用 sYCC（Y 全範圍 0~255）：video 預設 Rec709 是 16~235，白色最高只到 235，過曝判斷會失效、對比也較少
+    - 感測器固定用全視角模式（IMX219：1640x1232 2x2 binning，最高 81 fps），由 ISP 縮放到輸出解析度；
+      輸出建議維持 4:3，16:9 會被裁切、視角變小
+    - SensorTimestamp（感測器開始輸出這一幀的時間，CLOCK_BOOTTIME）換算成 monotonic，
+      取得 - 時間戳的最小值當基準，超出的部分 = 積壓（backlog_s）
+    - exposure：與 UsbCamera 相同單位（100 µs）；None = 自動曝光。手動時增益仍由 AGC 自動調整
+    - Picamera2 只有系統套件（apt python3-picamera2），要用系統 python3 或 venv 加 --system-site-packages
+    """
+
+    SENSOR_FULL_FOV = {"imx219": (1640, 1232), "imx477": (2028, 1520), "imx708": (2304, 1296), "ov5647": (1296, 972)}
+
+    def __init__(self, width: int = 1280, height: int = 960, fps: int = 30, exposure: Optional[float] = None,
+                 remap=None, index: int = 0, sensor_size: Optional[Tuple[int, int]] = None,
+                 ae_mode: str = "short", metering: str = "centre"):
+        self.device = f"picam{index}"
+        self.ae_mode, self.metering = ae_mode, metering
+        self._ev, self._ev_req = 0.0, 0.0              # 曝光補償（EV）：TagExposure 由主迴圈要求，相機執行緒套用
+        self.index, self.width, self.height, self.fps = index, width, height, fps
+        self.exposure, self.remap = exposure, remap
+        self.sensor_size = sensor_size
+        self._lock = threading.Lock()
+        self._frame, self._t, self._seq = None, 0.0, 0
+        self._t_buf = 0.0
+        self._backlog = 0.0
+        self._base = deque(maxlen=int(fps * 5))
+        self.skipped = 0
+        self.meta: dict = {}                            # 最近一幀的 ExposureTime / AnalogueGain / Lux 等
+        self._running = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        self._running.set()
+        self._thread = threading.Thread(target=self._loop, name="picam", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._running.clear()
+        if self._thread:
+            self._thread.join(timeout=3.0)
+
+    def latest(self):
+        with self._lock:
+            return self._frame, self._t, self._seq
+
+    def latest_buf_time(self) -> float:
+        with self._lock:
+            return self._t_buf
+
+    def backlog_s(self) -> float:
+        with self._lock:
+            return self._backlog
+
+    def set_ev(self, ev: float) -> None:
+        """自動曝光的目標亮度補償（EV，2 的次方）；手動曝光時無作用"""
+        self._ev_req = float(ev)
+
+    def exposure_info(self) -> dict:
+        md = self.meta
+        return {"曝光_ms": md.get("ExposureTime", math.nan) / 1000.0, "增益": md.get("AnalogueGain", math.nan) * md.get("DigitalGain", 1.0),
+                "EV": self._ev}
+
+    def _open(self):
+        from picamera2 import Picamera2
+        from libcamera import ColorSpace, controls as lc
+        cam = Picamera2(self.index)
+        model = str(cam.camera_properties.get("Model", "")).lower()
+        sensor = self.sensor_size or self.SENSOR_FULL_FOV.get(model)
+        if sensor is None:                              # 未知感測器：取視角最大（裁切範圍最大）且夠快的模式
+            modes = [m for m in cam.sensor_modes if m["fps"] >= self.fps] or cam.sensor_modes
+            m = max(modes, key=lambda m: (m["crop_limits"][2] * m["crop_limits"][3], -m["size"][0]))
+            sensor = tuple(m["size"])
+        dur = int(round(1e6 / self.fps))
+        ctrl = {"FrameDurationLimits": (dur, dur)}
+        if self.exposure is not None:
+            ctrl["ExposureTime"] = int(self.exposure * 100)
+        else:
+            ctrl["AeExposureMode"] = {"normal": lc.AeExposureModeEnum.Normal, "short": lc.AeExposureModeEnum.Short,
+                                      "long": lc.AeExposureModeEnum.Long}[self.ae_mode]
+            ctrl["AeMeteringMode"] = {"centre": lc.AeMeteringModeEnum.CentreWeighted, "spot": lc.AeMeteringModeEnum.Spot,
+                                      "matrix": lc.AeMeteringModeEnum.Matrix}[self.metering]
+            ctrl["ExposureValue"] = self._ev
+        cfg = cam.create_video_configuration(main={"size": (self.width, self.height), "format": "YUV420"},
+                                             sensor={"output_size": sensor}, buffer_count=4, queue=False,
+                                             controls=ctrl, colour_space=ColorSpace.Sycc())
+        cam.configure(cfg)
+        got = tuple(cam.camera_configuration()["main"]["size"])
+        if got != (self.width, self.height):
+            log.error("相機解析度 %dx%d，不是要求的 %dx%d（內參不適用），停止使用", got[0], got[1], self.width, self.height)
+            cam.close()
+            return None
+        cam.start()
+        log.info("相機 %s（%s，感測器 %dx%d）：%dx%d@%d YUV420 灰階，曝光 %s", self.device, model or "?", *sensor,
+                 self.width, self.height, self.fps,
+                 f"自動（{self.ae_mode}，測光 {self.metering}）" if self.exposure is None else f"{self.exposure * 0.1:.1f} ms")
+        return cam
+
+    def _loop(self) -> None:
+        import cv2
+        while self._running.is_set():
+            try:
+                cam = self._open()
+            except Exception as e:  # noqa: BLE001
+                log.warning("MIPI 相機開啟失敗：%s，1 s 後重試", e)
+                cam = None
+            if cam is None:
+                time.sleep(1.0)
+                continue
+            self._base.clear()
+            try:
+                while self._running.is_set():
+                    if self._ev_req != self._ev and self.exposure is None:
+                        cam.set_controls({"ExposureValue": self._ev_req})
+                        self._ev = self._ev_req
+                    req = cam.capture_request()
+                    try:
+                        now = time.monotonic()
+                        boot_off = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+                        md = req.get_metadata()
+                        a = req.make_array("main")
+                        g = np.ascontiguousarray(a[:self.height, :self.width])   # YUV420：前 height 列 = Y
+                    finally:
+                        req.release()
+                    t_buf = md["SensorTimestamp"] / 1e9 - boot_off
+                    age = now - t_buf
+                    self._base.append(age)
+                    backlog = max(0.0, age - min(self._base))
+                    if self.remap is not None:
+                        g = cv2.remap(g, self.remap[0], self.remap[1], cv2.INTER_LINEAR)
+                    with self._lock:
+                        self._backlog = backlog
+                        self.meta = md
+                        self._frame, self._t, self._t_buf, self._seq = g, now, t_buf, self._seq + 1
+            except Exception as e:  # noqa: BLE001
+                log.warning("MIPI 相機讀取失敗（%s），重新開啟", e)
+            finally:
+                try:
+                    cam.stop()
+                    cam.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+
+class TagExposure:
+    """依 tag 本身的亮度調整自動曝光補償（EV）
+
+    整體測光在降落時常失準：陽光直射白色平台、周圍是深色地面 → 平台過曝，黑格被白色暈開；
+    平台在陰影、周圍很亮 → tag 太暗、對比不足。相機自己的 AE 繼續運作，這裡只調它的目標亮度（EV）：
+    - 看到 tag：tag 範圍內白色部分（p95）≥ 235（接近飽和）→ EV 降；< 150 → EV 升
+      ID 正確但 decision margin 不足而沒採用（太暗 / 過曝、對比不夠）時也用它的位置測光
+    - 沒看到 tag 且畫面中央大片飽和（白色平台過曝、還認不出）→ EV 降，幫助先抓到平台
+    - 一段時間沒看到 tag、中央也不飽和 → EV 慢慢回 0
+    每次調整後等 period 讓 AE 收斂，避免來回振盪
+    """
+
+    WHITE_SAT, WHITE_DARK = 235.0, 150.0           # 白色 p95 目標 150~235（sYCC 全範圍，255 = 飽和）
+
+    def __init__(self, cam, ev_min: float = -2.0, ev_max: float = 3.0, step: float = 0.33, period: float = 0.3,
+                 release_s: float = 1.5):
+        self.cam, self.ev_min, self.ev_max, self.step, self.period, self.release_s = cam, ev_min, ev_max, step, period, release_s
+        self.ev = 0.0
+        self._t_change = 0.0
+        self._t_seen = -1e9
+        self.changes = 0
+
+    @staticmethod
+    def _sample(img: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> np.ndarray:
+        area = max(1, (x1 - x0) * (y1 - y0))
+        k = max(1, int(math.sqrt(area / 20000)))        # 最多取約 2 萬點
+        return img[y0:y1:k, x0:x1:k]
+
+    def update(self, frame: np.ndarray, det: "TagMeas", now: float) -> dict:
+        h, w = frame.shape[:2]
+        info = {"EV": self.ev}
+        want = self.ev
+        quad = det.corners if det.ok else det.weak_corners
+        if quad is not None:
+            self._t_seen = now
+            c = quad.reshape(-1, 2)
+            x0, y0 = (int(max(0, math.floor(v))) for v in c.min(0))
+            x1, y1 = int(min(w, math.ceil(c[:, 0].max()))), int(min(h, math.ceil(c[:, 1].max())))
+            if x1 - x0 >= 4 and y1 - y0 >= 4:
+                lo, hi = np.percentile(self._sample(frame, x0, y0, x1, y1), (5, 95))
+                info.update({"tag黑_p5": float(lo), "tag白_p95": float(hi)})
+                if hi >= self.WHITE_SAT:
+                    want = self.ev - self.step
+                elif hi < self.WHITE_DARK:
+                    want = self.ev + self.step
+        else:
+            roi = self._sample(frame, w // 4, h // 4, 3 * w // 4, 3 * h // 4)
+            sat = float(np.mean(roi >= 250))
+            info["中央飽和比例"] = sat
+            if sat > 0.15:
+                want = self.ev - self.step
+            elif now - self._t_seen > self.release_s and sat < 0.01 and self.ev != 0.0:
+                want = math.copysign(max(0.0, abs(self.ev) - self.step), self.ev)
+        want = min(self.ev_max, max(self.ev_min, want))
+        if abs(want - self.ev) > 1e-6 and now - self._t_change >= self.period:
+            self.ev, self._t_change = round(want, 2), now
+            self.changes += 1
+            self.cam.set_ev(self.ev)
+        info["EV"] = self.ev
+        return info
 
 
 class CvCamera:
@@ -550,6 +776,7 @@ class TagMeas:
     yaw_cam: float = math.nan              # tag 在影像中的旋轉（rad）
     detect_ms: float = math.nan
     corners: Optional[np.ndarray] = None   # 採用的 tag 四個角點（px）
+    weak_corners: Optional[np.ndarray] = None   # 沒有採用時：ID 正確但 margin 不足（太暗 / 過曝）的最大候選，只給曝光調整用
 
 
 def make_detector(cfg: AppConfig):
@@ -580,9 +807,12 @@ class NestedTagDetector:
         # tag_size = 1 → pose_t 再乘上該 ID 的實際尺寸（平移與 tag 尺寸成正比）
         res = self.det.detect(gray, estimate_tag_pose=True, camera_params=K, tag_size=1.0)
         m = TagMeas(detect_ms=(time.perf_counter() - t0) * 1000.0)
-        good = []
+        good, weak = [], []
         for r in res:
-            if r.tag_id not in self.cfg.tag_sizes or r.decision_margin < self.cfg.tag_min_margin:
+            if r.tag_id not in self.cfg.tag_sizes:
+                continue
+            if r.decision_margin < self.cfg.tag_min_margin:
+                weak.append(r)
                 continue
             c = r.corners
             edge = float(np.mean([np.linalg.norm(c[i] - c[(i + 1) % 4]) for i in range(4)]))
@@ -591,6 +821,8 @@ class NestedTagDetector:
             good.append((edge, r))
         m.ids = " ".join(str(r.tag_id) for _, r in sorted(good, key=lambda x: x[1].tag_id))
         if not good:
+            if weak:
+                m.weak_corners = np.asarray(max(weak, key=lambda r: float(np.ptp(r.corners[:, 0]))).corners, float)
             return m
         edge, r = max(good, key=lambda x: x[0])         # 影像中最大的 tag：角點最精準
         p = np.asarray(r.pose_t, float).ravel() * self.cfg.tag_sizes[r.tag_id]
@@ -614,7 +846,7 @@ def draw_overlay(img: np.ndarray, m: dict) -> None:
     """畫在 BGR 影像上。十字線在主點：tag 中心壓在十字上 = 相機座標 x、y 為 0（與送出的值同一基準）"""
     import cv2
     h, w = img.shape[:2]
-    state = (0, 255, 0) if m["sent"] else (0, 255, 255) if m["ok"] else (0, 0, 255)
+    state = (0, 255, 0) if m["sent"] else (0, 255, 255) if m["ok"] and m["mode"] != "FC LINK LOST" else (0, 0, 255)
 
     def line(a, b, color):
         cv2.line(img, a, b, (0, 0, 0), 4, cv2.LINE_AA)          # 黑邊：亮 / 暗背景都看得到
@@ -734,9 +966,11 @@ class MavLink:
     def __init__(self, cfg: AppConfig):
         self.cfg = cfg
         kw = dict(source_system=cfg.source_system, source_component=cfg.source_component, autoreconnect=True)
-        if cfg.conn.startswith("/dev/"):
+        if self.is_serial:
             kw["baud"] = cfg.baud
-        self.m = mavutil.mavlink_connection(cfg.conn, **kw)
+        self._kw = kw
+        self._reopen_t = 0.0
+        self.m = self._open_wait(60.0)
         self.tx_lock = threading.Lock()
         self.clock = BootClock()
         self.att = TimedBuffer(maxlen=20000, angle_idx=(2,))           # roll pitch yaw p q r（拍攝時間內插用）
@@ -751,6 +985,10 @@ class MavLink:
         self._running = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.heartbeat_seen = threading.Event()
+        self.last_hb_t = 0.0                              # 最後收到飛控 heartbeat 的 host 時間
+        self.link_lost_t: Optional[float] = None          # 連線中斷開始時間；None = 正常
+        self.link_lost_count = 0
+        self.link_lost_total_s = 0.0
         self._ready_hint_shown = False
         self.params: Dict[str, float] = {}
 
@@ -784,9 +1022,96 @@ class MavLink:
         for mid, hz in rates.items():
             self.command_long(M.MAV_CMD_SET_MESSAGE_INTERVAL, mid, 1e6 / hz)
 
+    @property
+    def is_serial(self) -> bool:
+        return self.cfg.conn == "auto" or self.cfg.conn.startswith("/dev/")
+
+    def serial_path(self) -> Optional[str]:
+        """auto：用 by-id 路徑。飛控重開時若舊的 ttyACM0 還開著，新裝置會變成 ttyACM1 / 2，by-id 則固定指到正確節點。
+        飛控重開時會先以 bootloader（產品名 *-BL）出現幾秒：不能開它，寫入資料可能讓飛控停在 bootloader"""
+        if self.cfg.conn != "auto":
+            return self.cfg.conn if os.path.exists(self.cfg.conn) else None
+        import glob
+        ids = sorted(glob.glob("/dev/serial/by-id/usb-ArduPilot_*-if00"))
+        app = [p for p in ids if "-BL_" not in os.path.basename(p)]
+        if app:
+            return app[0]
+        if ids:                                          # 只有 bootloader：等主韌體起來
+            return None
+        found = sorted(glob.glob("/dev/ttyACM*"))
+        return found[0] if found else None
+
+    def _open_wait(self, timeout: float):
+        """序列埠還沒出現（飛控比 companion 晚開機 / 正在重開）時等待，不要直接結束"""
+        if not self.is_serial:
+            return mavutil.mavlink_connection(self.cfg.conn, **self._kw)
+        t_end, warned = time.monotonic() + timeout, False
+        while True:
+            path = self.serial_path()
+            try:
+                if path is None:
+                    raise FileNotFoundError("找不到飛控序列埠")
+                m = mavutil.mavlink_connection(path, **self._kw)
+                log.info("飛控序列埠 %s（%s）", path, os.path.realpath(path))
+                return m
+            except Exception as e:  # noqa: BLE001
+                if time.monotonic() > t_end:
+                    raise SystemExit(f"{timeout:.0f} s 內開不到飛控（{self.cfg.conn}）：{e}")
+                if not warned:
+                    warned = True
+                    log.warning("開不到飛控 %s（%s），等待中（最多 %.0f s）", path or self.cfg.conn, e, timeout)
+                time.sleep(1.0)
+
+    LINK_TIMEOUT_S = 3.0                                  # ArduPilot heartbeat 1 Hz：3 s 沒收到 = 斷線
+
+    def link_ok(self) -> bool:
+        return self.link_lost_t is None and time.monotonic() - self.last_hb_t < self.LINK_TIMEOUT_S
+
+    def _watch_link(self) -> None:
+        """序列埠斷線時 pymavlink 寫入只回傳 -1、讀取錯誤也不會拋出到這裡：只能靠 heartbeat 判斷"""
+        now = time.monotonic()
+        if not self.heartbeat_seen.is_set() or now - self.last_hb_t < self.LINK_TIMEOUT_S:
+            return
+        if self.link_lost_t is None:
+            self.link_lost_t, self._link_warn_t = now, 0.0
+            self.link_lost_count += 1
+            if self.is_serial:                  # 立刻關掉舊連線：開著會佔住 ttyACM0，飛控回來時被改名
+                with self.tx_lock:
+                    try:
+                        self.m.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+        if now - self._link_warn_t >= 5.0:
+            self._link_warn_t = now
+            log.error("飛控連線中斷 %.0f s（%s 沒有 heartbeat）：LANDING_TARGET 送不到飛控。檢查 USB 線與飛控供電",
+                      now - self.last_hb_t, self.cfg.conn)
+        self._reopen_serial(now)
+
+    def _reopen_serial(self, now: float) -> None:
+        """USB 序列埠：飛控重開 / 重新插拔後裝置節點會重建，pymavlink 判定 dead 後不會再自己開。每 2 s 重開一次"""
+        if not self.is_serial or now - self._reopen_t < 2.0:
+            return
+        path = self.serial_path()
+        if path is None:
+            return
+        self._reopen_t = now
+        try:
+            new = mavutil.mavlink_connection(path, **self._kw)
+        except Exception as e:  # noqa: BLE001
+            log.debug("重開 %s 失敗：%s", path, e)
+            return
+        with self.tx_lock:
+            old, self.m = self.m, new
+        try:
+            old.close()
+        except Exception:  # noqa: BLE001
+            pass
+        log.info("已重新開啟 %s（%s），等待飛控 heartbeat", path, os.path.realpath(path))
+
     def _gcs_heartbeat(self) -> None:
         n = 0
         while self._running.is_set():
+            self._watch_link()
             try:
                 with self.tx_lock:
                     self.m.mav.heartbeat_send(mavutil.mavlink.MAV_TYPE_ONBOARD_CONTROLLER,
@@ -804,6 +1129,7 @@ class MavLink:
                 msg = self.m.recv_match(blocking=True, timeout=0.5)
             except Exception as e:      # noqa: BLE001
                 log.debug("mavlink recv: %s", e)
+                time.sleep(0.05)        # 斷線時連線已關閉：避免空轉
                 continue
             if msg is None:
                 continue
@@ -831,6 +1157,13 @@ class MavLink:
                 return
             self.mode = COPTER_MODES.get(msg.custom_mode, str(msg.custom_mode))
             self.armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+            self.last_hb_t = now
+            if self.link_lost_t is not None:
+                lost = now - self.link_lost_t + self.LINK_TIMEOUT_S
+                self.link_lost_total_s += lost
+                self.link_lost_t = None
+                log.warning("飛控連線恢復（中斷約 %.0f s），重新要求資料串流", lost)
+                threading.Thread(target=self.request_streams, name="mav-rates", daemon=True).start()
             self.heartbeat_seen.set()
         elif typ == "ATTITUDE":
             self.att.append(self._host_t(msg, now), [msg.roll, msg.pitch, msg.yaw,
@@ -1123,6 +1456,7 @@ class FrameLogger:
         self.path = os.path.join(cfg.log_dir, datetime.datetime.now().strftime("plnd_%Y%m%d_%H%M%S.csv"))
         self.columns = (
             ["影像ID", "影像積壓_s", "取得時間_s", "拍攝時間_s", "飛控時間_s", "模式", "解鎖", "落地狀態", "自動階段"]
+            + ["曝光_ms", "增益", "EV", "tag黑_p5", "tag白_p95", "中央飽和比例"]
             + ["偵測", "使用ID", "偵測到ID", "像素u", "像素v", "tag邊長_px", "decision_margin", "偵測耗時_ms"]
             + _cols("相機", ["x_m", "y_m", "z_m"])
             + ["送出", "送出frame", "送出x_m", "送出y_m", "送出z_m", "送出距離_m", "處理延遲_ms"]
@@ -1199,7 +1533,7 @@ def ensure_precland_params(mav: MavLink, cfg: AppConfig) -> None:
         return
     problem = f"飛控 PLND_ENABLED = {enabled:g}、PLND_TYPE = {ptype}（需要 1 / 1）：LANDING_TARGET 會被忽略，LAND 只會原地降落"
     if cfg.mode != "sim":
-        log.error("%s。請在 GCS 載入 params/precland_real_uhd4k.parm 後重開飛控", problem)
+        log.error("%s。請在 GCS 載入 params/precland_real_<相機>.parm（uhd4k / imx219）後重開飛控", problem)
         return
     if mav.armed:
         log.error("%s。飛機已解鎖，無法自動修正：請落地後重新啟動本程式", problem)
@@ -1228,11 +1562,19 @@ def check_real_setup(mav: MavLink, cfg: AppConfig) -> None:
         log.warning("讀不到飛控 PLND_LAG，略過起飛前參數檢查")
         return
     if cfg.plnd_lag_s and abs(lag - cfg.plnd_lag_s) > 0.02:
-        log.warning("飛控 PLND_LAG = %.3f s，此相機實測 %.3f s：請載入 params/precland_real_uhd4k.parm", lag, cfg.plnd_lag_s)
+        log.warning("飛控 PLND_LAG = %.3f s，此相機實測 %.3f s：請載入 params/precland_real_<相機>.parm（uhd4k / imx219），或只改 PLND_LAG", lag, cfg.plnd_lag_s)
     else:
         log.info("飛控 PLND_LAG = %.3f s", lag)
     if all(mav.get_param(f"PLND_CAM_POS_{a}") == 0 for a in "XYZ"):
         log.warning("飛控 PLND_CAM_POS_X/Y/Z 都是 0：請填入相機相對 IMU 的實測位置")
+    mav.command_long(mavutil.mavlink.MAV_CMD_REQUEST_MESSAGE, mavutil.mavlink.MAVLINK_MSG_ID_POWER_STATUS)
+    t_end = time.monotonic() + 2.0
+    while time.monotonic() < t_end and "POWER_STATUS" not in mav.latest:
+        time.sleep(0.05)
+    ps = mav.latest.get("POWER_STATUS")
+    if ps is not None and not ps.flags & mavutil.mavlink.MAV_POWER_STATUS_BRICK_VALID:
+        log.warning("飛控只靠 USB 供電（電源模組無電）：Pi 5 用 3 A 電源時 USB 合計只供 600 mA，相機串流會讓飛控斷電重開。"
+                    "請接電池 / 電源模組")
 
 
 class PrecisionLandApp:
@@ -1252,11 +1594,20 @@ class PrecisionLandApp:
                 remap = undistort_maps(cfg.fx, cfg.fy or cfg.fx, cfg.cx, cfg.cy, cfg.cam_dist, cfg.cam_width, cfg.cam_height)
             self.cam = UsbCamera(dev, cfg.cam_width, cfg.cam_height, cfg.cam_fps, cfg.cam_exposure, remap,
                                  name="" if cfg.device else cfg.cam_name)
+        elif cfg.camera_source == "picam":
+            remap = None
+            if cfg.cam_dist:
+                if not cfg.fx:
+                    raise SystemExit("有畸變係數但沒有 fx（請用 --cam-profile）")
+                remap = undistort_maps(cfg.fx, cfg.fy or cfg.fx, cfg.cx, cfg.cy, cfg.cam_dist, cfg.cam_width, cfg.cam_height)
+            self.cam = PiCamera(cfg.cam_width, cfg.cam_height, cfg.cam_fps, cfg.cam_exposure, remap,
+                                ae_mode=cfg.cam_ae_mode, metering=cfg.cam_metering)
         else:
             if not cfg.rtsp_url:
                 raise SystemExit("real 模式需指定 --cam-profile（USB 相機）或 --rtsp URL")
             self.cam = CvCamera(cfg.rtsp_url)
         self.detector = NestedTagDetector(cfg)
+        self.tag_ae = TagExposure(self.cam) if (cfg.tag_ae and cfg.cam_exposure is None and hasattr(self.cam, "set_ev")) else None
         self.mav = MavLink(cfg)
         self.truth = SimTruth(cfg, self.mav) if cfg.sim_truth else None
         self.auto: Optional[SimAutoTest] = None
@@ -1302,7 +1653,8 @@ class PrecisionLandApp:
             if not self.preview.due():
                 return
             n, dt = len(self._frame_times), self._frame_times[-1] - self._frame_times[0]
-            m = {"ok": det.ok, "sent": sent, "mode": self.mav.mode, "armed": bool(self.mav.armed),
+            m = {"ok": det.ok, "sent": sent, "mode": self.mav.mode if self.mav.link_ok() else "FC LINK LOST",
+                 "armed": bool(self.mav.armed),
                  "cx": K[2], "cy": K[3], "nose": [float(v) for v in self.C_bc[0, :2]],
                  "fps": (n - 1) / dt if dt > 0 else 0.0, "detect_ms": det.detect_ms}
             if det.ok:
@@ -1370,6 +1722,10 @@ class PrecisionLandApp:
                 self.stats["max_backlog_s"] = max(self.stats.get("max_backlog_s", 0.0), backlog)
                 row = self._row_base(seq, t_arr, t_cap, det)
                 row["影像積壓_s"] = backlog
+                if hasattr(self.cam, "exposure_info"):
+                    row.update(self.cam.exposure_info())
+                if self.tag_ae is not None:
+                    row.update(self.tag_ae.update(frame, det, time.monotonic()))
                 sent = False
                 if det.ok:
                     self.stats["detections"] += 1
@@ -1384,8 +1740,12 @@ class PrecisionLandApp:
                     if now - last_send >= min_send_dt and not stale:
                         size = 2 * math.atan2(self.cfg.tag_sizes[det.tag_id] / 2, float(np.linalg.norm(det.p_cam)))
                         self.mav.send_landing_target(int(t_cap * 1e6), frame_id, send_vec, size)
-                        last_send, sent = now, True
-                        self.stats["sent"] += 1
+                        last_send = now
+                        if self.mav.link_ok():
+                            sent = True
+                            self.stats["sent"] += 1
+                        else:                           # 飛控斷線：寫入不會報錯，但飛控收不到
+                            self.stats["sent_no_link"] = self.stats.get("sent_no_link", 0) + 1
                     row.update({"送出": int(sent), "送出frame": "BODY_FRD" if frame_id == MAV_FRAME_BODY_FRD else "LOCAL_FRD",
                                 "送出x_m": send_vec[0], "送出y_m": send_vec[1], "送出z_m": send_vec[2],
                                 "送出距離_m": float(np.linalg.norm(send_vec)),
@@ -1404,7 +1764,7 @@ class PrecisionLandApp:
                 if time.monotonic() - last_print > 2.0:
                     last_print = time.monotonic()
                     log.info("模式 %-7s 解鎖 %d | 影像 %d 偵測 %d 送出 %d | %s",
-                             self.mav.mode, self.mav.armed, self.stats["frames"], self.stats["detections"],
+                             self.mav.mode if self.mav.link_ok() else "飛控斷線", self.mav.armed, self.stats["frames"], self.stats["detections"],
                              self.stats["sent"],
                              f"ID {det.tag_id} cam=({det.p_cam[0]:+.3f},{det.p_cam[1]:+.3f},{det.p_cam[2]:.3f})"
                              if det.ok else "未偵測")
@@ -1476,6 +1836,12 @@ class PrecisionLandApp:
     def _finish(self) -> dict:
         self.logger.close()
         summary = {"log_csv": self.logger.path, **self.stats}
+        if self.tag_ae is not None:
+            summary["tag_ae"] = {"changes": self.tag_ae.changes, "final_ev": self.tag_ae.ev}
+        if self.mav.link_lost_count:
+            summary["fc_link_lost"] = {"count": self.mav.link_lost_count, "total_s": round(self.mav.link_lost_total_s, 1)}
+            log.error("本次執行飛控連線中斷 %d 次（不含結束時仍中斷的時間，已恢復部分約 %.0f s）",
+                      self.mav.link_lost_count, self.mav.link_lost_total_s)
         if self.meas_err:
             arr = np.array(self.meas_err)
             for name, sel in (("all", np.ones(len(arr), bool)), ("below_2m", arr[:, 0] < 2.0),
@@ -1527,14 +1893,19 @@ class PrecisionLandApp:
 def build_config_from_args(argv=None) -> AppConfig:
     p = argparse.ArgumentParser(description="ArduPilot AprilTag precision landing（LANDING_TARGET）")
     p.add_argument("--mode", choices=("real", "sim"), default="real")
-    p.add_argument("--conn", help="MAVLink 連線（sim 預設 tcp:127.0.0.1:5762＝SITL SERIAL1 直連，不經 MAVProxy（經 MAVProxy 轉送會增加延遲 / 抖動，且 MAVProxy 會覆寫串流頻率））")
+    p.add_argument("--conn", help="MAVLink 連線（real 預設 auto：/dev/serial/by-id/usb-ArduPilot_*-if00；sim 預設 tcp:127.0.0.1:5762＝SITL SERIAL1 直連，不經 MAVProxy（經 MAVProxy 轉送會增加延遲 / 抖動，且 MAVProxy 會覆寫串流頻率））")
     p.add_argument("--baud", type=int)
     p.add_argument("--rtsp", help="real：RTSP URL")
-    p.add_argument("--camera", choices=("udp", "rtsp", "device"))
-    p.add_argument("--cam-profile", help="USB 相機校正檔（camera_profiles/*.json）：解析度、內參、畸變、延遲。"
-                                         "real 未指定 --rtsp 時預設 camera_profiles/uhd4k_1280x720.json")
+    p.add_argument("--camera", choices=("udp", "rtsp", "device", "picam"))
+    p.add_argument("--cam-profile", help="相機校正檔（camera_profiles/*.json）：解析度、內參、畸變、延遲。"
+                                         "real 未指定 --rtsp 時預設 camera_profiles/uhd4k_1280x720.json；"
+                                         "沒接 USB 相機但有 Pi MIPI 相機（IMX219）時預設 camera_profiles/imx219_1280x960.json")
     p.add_argument("--device", help="USB 相機 /dev/videoN（預設依 profile 內的名稱尋找）")
-    p.add_argument("--exposure", type=float, help="USB 相機手動曝光（100 µs 單位，預設自動）")
+    p.add_argument("--exposure", type=float, help="相機手動曝光（100 µs 單位，例如 50 = 5 ms；預設自動）")
+    p.add_argument("--ae-mode", choices=("short", "normal", "long"),
+                   help="MIPI 自動曝光模式（預設 short：亮度不足時先加增益，曝光時間短、拖影少）")
+    p.add_argument("--metering", choices=("centre", "spot", "matrix"), help="MIPI 測光（預設 centre）")
+    p.add_argument("--no-tag-ae", action="store_true", help="MIPI：關閉依 tag 亮度調整曝光補償（EV）")
     p.add_argument("--cam-yaw", type=float, default=0.0,
                    help="下視相機安裝方向：影像上方相對機頭的順時針角度 deg（0 = 影像上方朝機頭）")
     p.add_argument("--tag-sizes", help="實際 tag 邊長 m，例如 0:0.75,1:0.15,2:0.03（要以尺實量印出來的 tag）")
@@ -1561,7 +1932,7 @@ def build_config_from_args(argv=None) -> AppConfig:
 
     cfg = replace(AppConfig(mode=a.mode), **PRESETS[a.mode])
     if a.mode == "real" and not (a.cam_profile or a.rtsp or a.camera):
-        a.cam_profile = DEFAULT_CAM_PROFILE
+        a.cam_profile = default_cam_profile()
     if a.cam_profile:
         cfg = replace(cfg, **load_camera_profile(a.cam_profile))
     if a.cam_yaw:
@@ -1570,7 +1941,7 @@ def build_config_from_args(argv=None) -> AppConfig:
         cfg = replace(cfg, cam_to_body=tuple(tuple(float(v) for v in r) for r in C))
     if a.tag_sizes:
         cfg = replace(cfg, tag_sizes={int(k): float(v) for k, v in (x.split(":") for x in a.tag_sizes.split(","))})
-    upd = {"device": a.device, "cam_exposure": a.exposure,
+    upd = {"device": a.device, "cam_exposure": a.exposure, "cam_ae_mode": a.ae_mode, "cam_metering": a.metering,
            "conn": a.conn, "baud": a.baud, "rtsp_url": a.rtsp, "camera_source": a.camera, "udp_port": a.udp_port,
            "fov_horizontal_deg": a.fov_h, "fx": a.fx, "fy": a.fy, "cx": a.cx, "cy": a.cy,
            "video_latency_s": a.video_latency, "send_frame": a.frame, "quad_decimate": a.decimate, "nthreads": a.nthreads,
@@ -1584,6 +1955,8 @@ def build_config_from_args(argv=None) -> AppConfig:
         log.warning("未指定 --tag-sizes，使用模擬平台尺寸 %s：水平位置與距離都和 tag 邊長成正比，實飛請填實量值", cfg.tag_sizes)
     if a.preview:
         cfg = replace(cfg, show_preview=True)
+    if a.no_tag_ae:
+        cfg = replace(cfg, tag_ae=False)
     if a.sim_auto:
         if cfg.mode != "sim":
             raise SystemExit("--sim-auto 只能在 --mode sim 使用")

@@ -1,0 +1,22 @@
+# 實機：Pi MIPI 相機 IMX219（camera_profiles/imx219_1280x960.json）+ companion 送 LANDING_TARGET（PLND_TYPE 變更後需重開機）
+# 與 precland_real_uhd4k.parm 只差 PLND_LAG 與相機安裝位置；PSC_NE_POS_P 等 sim 專用調校刻意不放在這裡
+
+PLND_ENABLED     1
+PLND_TYPE        1        # MAVLink
+PLND_EST_TYPE    1        # Kalman filter
+PLND_LAG         0.035    # 拍攝→飛控收到。Pi 5 60 fps 推算 0.033（戶外短曝光）~0.041（室內自動曝光）；USB UHD4K 為 0.05
+PLND_CAM_POS_X   0.0      # ★ 必改：MIPI 相機鏡頭相對 IMU（FRD, m），換相機後重新用尺量
+PLND_CAM_POS_Y   0.0      # ★ 必改
+PLND_CAM_POS_Z   0.0      # ★ 必改
+PLND_ORIENT      25       # 相機朝下
+PLND_LAND_OFS_X  0
+PLND_LAND_OFS_Y  0
+PLND_XY_DIST_MAX 1.0      # 水平誤差大於此值時暫停下降（m）
+PLND_STRICT      1        # 目標遺失：重試
+PLND_RET_MAX     4
+PLND_TIMEOUT     4
+PLND_RET_BEHAVE  0
+PLND_ALT_MIN     0        # 沒有測距儀時一定要 0（見 README：平台高於地面）
+PLND_ALT_MAX     0
+
+LAND_SPD_MS      0.3

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-USB 相機實測工具：相機固定對著螢幕，由螢幕顯示測試圖案，量測延遲 / 幀率 / 內參 / 偵測品質
+相機實測工具（USB UVC / Pi MIPI）：相機固定對著螢幕，由螢幕顯示測試圖案，量測延遲 / 幀率 / 內參 / 偵測品質
 
   python3 cam_test.py latency --sweep                     # 螢幕翻轉 ArUco → 相機解出的時間（解析度 / 曝光比較）
   python3 cam_test.py drift                               # 相機 / 支架是否在動
@@ -14,6 +14,11 @@ USB 相機實測工具：相機固定對著螢幕，由螢幕顯示測試圖案�
   python3 cam_test.py refit --f 746 --profile camera_profiles/uhd4k_1280x720.json --pts logs/camtest/calib_pts_*.npz  # 固定 f 重算主點與畸變
 
 結果存在 logs/camtest/*.json。全螢幕測試中按 Esc 或 q 中止。
+
+Pi MIPI 相機（Picamera2，需系統 python3）：所有指令前加 --camera picam，--size 預設改為 1280x960（4:3 全視角），
+校正檔存成 camera_profiles/imx219_<size>.json。螢幕沒有 EDID（強制 HDMI）時加 --screen-mm 598
+  python3 cam_test.py --camera picam --screen-mm 598 latency --fps 60 --sweep
+  python3 cam_test.py --camera picam --screen-mm 598 ae --profile camera_profiles/imx219_1280x960.json   # 光照變化 / 自動曝光
 """
 
 from __future__ import annotations
@@ -35,15 +40,35 @@ import numpy as np
 
 from dataclasses import replace
 
-from ap_precland import AppConfig, HERE, NestedTagDetector, UsbCamera, find_v4l2, undistort_maps
+from ap_precland import AppConfig, HERE, NestedTagDetector, PiCamera, UsbCamera, find_v4l2, undistort_maps
 
 OUT_DIR = os.path.join(HERE, "logs", "camtest")
 WIN = "cam_test"
+CAM_FOURCC = "MJPG"                                   # main() 依 --fourcc 設定
+CAMERA = "usb"                                        # main() 依 --camera 設定：usb | picam
+SCREEN_MM = 0.0                                       # main() 依 --screen-mm 設定：EDID 讀不到螢幕寬度時使用
 MARKER_IDS = (10, 23)
 
 
 def find_camera(name: str = "UHD4K"):
+    if CAMERA == "picam":
+        return "picam0"
     return find_v4l2(name) or None
+
+
+def make_cam(dev, w: int, h: int, fps: int, exposure=None, remap=None):
+    """依 --camera 建立 USB（V4L2）或 MIPI（Picamera2）相機；介面相同"""
+    if CAMERA == "picam":
+        return PiCamera(w, h, fps, exposure, remap)
+    return UsbCamera(dev, w, h, fps, exposure, remap, fourcc=CAM_FOURCC)
+
+
+def cam_label() -> str:
+    return "IMX219" if CAMERA == "picam" else "UHD4K"
+
+
+def profile_path(size: str) -> str:
+    return os.path.join(HERE, "camera_profiles", f"{cam_label().lower()}_{size}.json")
 
 
 def parse_size(s: str) -> Tuple[int, int]:
@@ -69,7 +94,9 @@ class Screen:
         hz = re.search(r"([\d.]+)\*", out)
         self.hz = float(hz.group(1)) if hz else 0.0
         mm = re.search(r"(\d+)mm x (\d+)mm", out)
-        self.mm_per_px = int(mm.group(1)) / self.w if mm else 0.0     # EDID 螢幕實體寬度
+        self.mm_per_px = int(mm.group(1)) / self.w if mm and int(mm.group(1)) else 0.0     # EDID 螢幕實體寬度
+        if SCREEN_MM:                                   # 強制 HDMI（cmdline video=...D）時 EDID 為 0 mm
+            self.mm_per_px = SCREEN_MM / self.w
         cv2.namedWindow(WIN, cv2.WINDOW_NORMAL | cv2.WINDOW_FREERATIO | cv2.WINDOW_GUI_NORMAL)
         cv2.setWindowProperty(WIN, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
         self.show(np.zeros((self.h, self.w), np.uint8))
@@ -115,7 +142,7 @@ def marker_page(d, mid: int, w: int, h: int) -> np.ndarray:
 class FrameWatcher(threading.Thread):
     """每幀記錄：取得時間、驅動時間戳、偵測到的 ID、與上一幀的差異量"""
 
-    def __init__(self, cam: UsbCamera):
+    def __init__(self, cam):
         super().__init__(daemon=True)
         self.cam = cam
         self.rows: List[Tuple[float, float, int, float]] = []
@@ -184,7 +211,7 @@ def summarize_latency(flips, rows, fps) -> dict:
 def run_latency(dev, size, fps, flips, exposure, screen: Screen) -> Optional[dict]:
     d, _ = aruco_detector()
     pages = {m: marker_page(d, m, screen.w, screen.h) for m in MARKER_IDS}
-    cam = UsbCamera(dev, size[0], size[1], fps, exposure)
+    cam = make_cam(dev, size[0], size[1], fps, exposure)
     cam.start()
     screen.show(pages[MARKER_IDS[0]])
     if not screen.pump(2.5):                            # 等自動曝光穩定
@@ -216,7 +243,7 @@ def run_latency(dev, size, fps, flips, exposure, screen: Screen) -> Optional[dic
     if aborted or len(w.rows) < 30:
         return None
     r = summarize_latency(rec, w.rows, fps)
-    r.update({"size": f"{size[0]}x{size[1]}", "req_fps": fps, "exposure": exposure, "show_ms_median": float(np.median(show_cost)),
+    r.update({"size": f"{size[0]}x{size[1]}", "fourcc": "YUV420" if CAMERA == "picam" else CAM_FOURCC, "req_fps": fps, "exposure": exposure, "show_ms_median": float(np.median(show_cost)),
               "scan_ms_median": float(np.median(w.scan_ms)), "skipped": skipped, "last_backlog_s": backlog})
     return r
 
@@ -226,7 +253,7 @@ def fmt_lat(r: dict) -> str:
     if d is None:                                       # 曝光太短 / 太暗：一次都沒解出
         return f"{r['size']:>10} exp={str(r['exposure']):>5} {r['fps']:5.1f} fps | 看到   0/{r['flips']:3d}"
     c = r["first_change_ms"] or {"median": float("nan")}
-    return (f"{r['size']:>10} exp={str(r['exposure']):>5} {r['fps']:5.1f} fps | 看到 {r['seen']:3d}/{r['flips']:3d} | "
+    return (f"{r['size']:>10} {r.get('fourcc', 'MJPG')} exp={str(r['exposure']):>5} {r['fps']:5.1f} fps | 看到 {r['seen']:3d}/{r['flips']:3d} | "
             f"解出 ID：min {d['min']:5.1f} 中位 {d['median']:5.1f} 平均 {d['mean']:5.1f} p95 {d['p95']:5.1f} max {d['max']:5.1f} ms | "
             f"畫面變化中位 {c['median']:5.1f} ms | 掉幀 {r['skipped']}")
 
@@ -235,7 +262,10 @@ def cmd_latency(a):
     dev = a.device or find_camera()
     screen = Screen()
     print(f"相機 {dev}，螢幕 {screen.w}x{screen.h}")
-    if a.sweep:
+    if a.sweep and CAMERA == "picam":                  # 4:3 全視角；曝光 10 / 5 / 2 ms
+        jobs = [(s, None) for s in ((1640, 1232), (1280, 960), (640, 480))]
+        jobs += [((1280, 960), e) for e in (100, 50, 20)]
+    elif a.sweep:
         jobs = [(s, e) for s in ((1920, 1080), (1280, 720), (960, 540), (640, 480)) for e in (None,)]
         jobs += [((1280, 720), e) for e in (100, 50, 20)]
     else:
@@ -253,7 +283,7 @@ def cmd_latency(a):
                 print(fmt_lat(r), flush=True)
     finally:
         screen.close()
-    print("結果：", save_json("latency", {"device": dev, "screen": [screen.w, screen.h], "screen_hz": screen.hz, "runs": out}))
+    print("結果：", save_json("latency", {"device": dev, "camera": CAMERA, "req_fps": a.fps, "screen": [screen.w, screen.h], "screen_hz": screen.hz, "runs": out}))
 
 
 
@@ -286,7 +316,7 @@ def board_page(img, sw, sh, ox, oy) -> np.ndarray:
     return page
 
 
-def grab_frames(cam: UsbCamera, screen: Screen, n: int) -> list:
+def grab_frames(cam, screen: Screen, n: int) -> list:
     out, last = [], cam.latest()[2]
     t_end = time.monotonic() + n / cam.fps * 3 + 1.0
     while len(out) < n and time.monotonic() < t_end:
@@ -323,7 +353,7 @@ def collect_points(dev, size, fps, exposure, screen: Screen, shifts: int = 4, fr
     board, img, nx, ny = make_board(screen.w, screen.h)
     det = cv2.aruco.CharucoDetector(board)
     ch = board.getChessboardCorners()[:, :2]
-    cam = UsbCamera(dev, size[0], size[1], fps, exposure)
+    cam = make_cam(dev, size[0], size[1], fps, exposure)
     cam.start()
     mx, my = screen.w - img.shape[1], screen.h - img.shape[0]
     obj, pix, grp = [], [], []
@@ -423,7 +453,7 @@ def write_profile(size, fps, exposure, sets, path) -> dict:
     w, h = size
     r = fit_per_group(sets, size)
     spread = r["tilt_range_deg"][1] - r["tilt_range_deg"][0]
-    prof = {"device_name": "UHD4K", "width": w, "height": h, "fps": fps, "exposure": exposure,
+    prof = {"device_name": cam_label(), "backend": "picamera2" if CAMERA == "picam" else "v4l2", "width": w, "height": h, "fps": fps, "exposure": exposure,
             "fx": r["fx"], "fy": r["fy"], "cx": r["cx"], "cy": r["cy"], "dist": r["dist"], "rms_px": r["rms_px"],
             "capture_to_host_s": 0.0, "method": "per-view joint", "views": r["views"],
             "tilt_range_deg": r["tilt_range_deg"],
@@ -473,7 +503,7 @@ def cmd_tag(a):
                                                                        size[0] / 2, size[1] / 2)
     remap = undistort_maps(*K, prof["dist"], *size) if prof else None
     screen = Screen()
-    cam = UsbCamera(dev, size[0], size[1], a.fps, a.exposure, remap)
+    cam = make_cam(dev, size[0], size[1], a.fps, a.exposure, remap)
     cam.start()
     cfg = AppConfig(quad_decimate=a.decimate, tag_min_margin=a.min_margin)
     det = NestedTagDetector(cfg)
@@ -520,7 +550,7 @@ def cmd_grid(a):
     size = parse_size(a.size)
     prof = load_prof(a.profile)
     screen = Screen()
-    cam = UsbCamera(dev, size[0], size[1], a.fps, a.exposure)      # 原始影像，各種校正條件離線比較
+    cam = make_cam(dev, size[0], size[1], a.fps, a.exposure)      # 原始影像，各種校正條件離線比較
     cam.start()
     side = a.side
     xs = np.linspace(side / 2 + 8, screen.w - side / 2 - 8, a.nx)
@@ -598,7 +628,7 @@ def cmd_drift(a):
     screen = Screen()
     board, img, _, _ = make_board(screen.w, screen.h)
     det = cv2.aruco.CharucoDetector(board)
-    cam = UsbCamera(dev, size[0], size[1], a.fps, a.exposure)
+    cam = make_cam(dev, size[0], size[1], a.fps, a.exposure)
     cam.start()
     screen.show(board_page(img, screen.w, screen.h, 40, 40))
     rows, ref = [], None
@@ -720,6 +750,91 @@ def cmd_e2e(a):
 
 
 
+def cmd_ae(a):
+    """光照變化：A 正常 / B 白色平台在暗處（整體測光偏亮 → 平台過曝）/ C 平台在陰影、周圍很亮（tag 太暗）
+    螢幕 → ap_precland（real，假飛控）；比較每段偵測率、恢復時間、EV / 曝光 / 增益 / tag 白色亮度。--no-tag-ae 比較關閉時"""
+    os.environ.setdefault("MAVLINK20", "1")
+    from pymavlink import mavutil
+    fc = mavutil.mavlink_connection(f"tcpin:127.0.0.1:{a.port}", source_system=1, source_component=1)
+    stop = threading.Event()
+
+    def fc_loop():
+        last = 0.0
+        while not stop.is_set():
+            if time.monotonic() - last > 0.5:
+                last = time.monotonic()
+                fc.mav.heartbeat_send(mavutil.mavlink.MAV_TYPE_QUADROTOR, mavutil.mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA, 0, 0, 0)
+            fc.recv_match(blocking=True, timeout=0.05)
+
+    th = threading.Thread(target=fc_loop, daemon=True)
+    th.start()
+    log_dir = os.path.join(OUT_DIR, "ae_logs")
+    screen, proc, marks = None, None, []
+    try:
+        screen = Screen()
+        cx, cy, side = screen.w // 2, screen.h // 2, a.side
+        tag = tag_page(screen.w, screen.h, side, cx, cy)
+        pad = side // 2 + 70
+        win = (slice(cy - pad, cy + pad), slice(cx - pad, cx + pad))
+        bright = np.zeros_like(tag)
+        bright[win] = tag[win]
+        shade = np.full_like(tag, 255)
+        lin = (tag[win].astype(np.float32) / 255) ** 2.2 / a.shade          # 線性光量降為 1/shade
+        shade[win] = (255 * lin ** (1 / 2.2)).astype(np.uint8)
+        pages = {"A": tag, "B": bright, "C": shade}
+        e0 = side * 0.5 * screen.mm_per_px / 1000 if screen.mm_per_px else 0.75
+        cmd = [sys.executable, os.path.join(HERE, "ap_precland.py"), "--mode", "real", "--conn", f"tcp:127.0.0.1:{a.port}",
+               "--cam-profile", a.profile, "--log-dir", log_dir, "--tag-sizes", f"0:{e0:.5f},1:{e0 / 5:.5f},2:{e0 / 25:.5f}"]
+        if a.no_tag_ae:
+            cmd.append("--no-tag-ae")
+        screen.show(tag)
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not screen.pump(8.0):
+            return
+        for name in a.sequence:
+            screen.show(pages[name])
+            marks.append((time.monotonic(), name))
+            if not screen.pump(a.phase):
+                return
+        marks.append((time.monotonic(), "end"))
+    finally:
+        stop.set()
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if screen is not None:
+            screen.close()
+    import csv
+    import glob
+    r = list(csv.DictReader(open(sorted(glob.glob(os.path.join(log_dir, "plnd_*.csv")))[-1], encoding="utf-8-sig")))
+    t = np.array([float(x["取得時間_s"]) for x in r])
+    ok = np.array([x["偵測"] == "1" for x in r])
+
+    def col(k):
+        return np.array([float(x[k]) if x.get(k) not in (None, "") else np.nan for x in r])
+
+    def med(v):
+        return float(np.nanmedian(v)) if np.isfinite(v).any() else float("nan")
+
+    ev, ex, gn, wh = col("EV"), col("曝光_ms"), col("增益"), col("tag白_p95")
+    out = {"tag_ae": not a.no_tag_ae, "shade": a.shade, "phase_s": a.phase, "phases": []}
+    for (t0, name), (t1, _) in zip(marks[:-1], marks[1:]):
+        sel, late = (t > t0) & (t < t1), (t > t0 + 2.0) & (t < t1)
+        hit = t[sel & ok]
+        ph = {"scene": name, "detect_pct": float(ok[sel].mean() * 100), "detect_after_2s_pct": float(ok[late].mean() * 100),
+              "first_ms": float((hit[0] - t0) * 1000) if len(hit) else None, "ev": med(ev[late]), "exposure_ms": med(ex[late]),
+              "gain": med(gn[late]), "tag_white_p95": med(wh[late])}
+        out["phases"].append(ph)
+        print(f"{name}  偵測 {ph['detect_pct']:5.1f}%（2 s 後 {ph['detect_after_2s_pct']:5.1f}%）| EV {ph['ev']:+.2f} 曝光 {ph['exposure_ms']:5.2f} ms "
+              f"增益 {ph['gain']:4.2f} | tag 白 p95 {ph['tag_white_p95']:5.1f}", flush=True)
+    out["detect_pct"] = float(ok[t > marks[0][0]].mean() * 100)
+    print(f"總偵測率 {out['detect_pct']:.1f}%（tag AE {'開' if out['tag_ae'] else '關'}）")
+    print("結果：", save_json("ae", out))
+
+
 def fit_multi_pose(views, size) -> dict:
     """多姿態（Zhang）：views = [(螢幕座標, 影像座標)]，每組是相機擺在一個不同角度時的全部點"""
     w, h = size
@@ -779,10 +894,10 @@ def cmd_calib_multi(a):
         raise SystemExit("有效視角不足 4 個")
     r = fit_multi_pose(views, size)
     print(f"f=({r['fx']:.1f},{r['fy']:.1f}) c=({r['cx']:.1f},{r['cy']:.1f}) RMS {r['rms_px']:.3f} px 傾斜 {np.round(r['tilts_deg'], 1).tolist()}")
-    path = os.path.join(HERE, "camera_profiles", f"uhd4k_{a.size}.json")
+    path = profile_path(a.size)
     prof = load_prof(path) if os.path.exists(path) else {}
     prof.update({k: r[k] for k in ("fx", "fy", "cx", "cy", "dist", "rms_px")})
-    prof.update({"device_name": "UHD4K", "width": size[0], "height": size[1], "fps": a.fps, "exposure": a.exposure,
+    prof.update({"device_name": cam_label(), "backend": "picamera2" if CAMERA == "picam" else "v4l2", "width": size[0], "height": size[1], "fps": a.fps, "exposure": a.exposure,
                  "method": "multi-pose Zhang", "f_note": ""})
     with open(path, "w", encoding="utf-8") as f:
         json.dump(prof, f, indent=1, ensure_ascii=False)
@@ -820,7 +935,7 @@ def cmd_calib(a):
               f"（無畸變 {ft['no_dist_rms_px']:.3f}，保留組 {ft['holdout_rms_px']:.3f}）"
               f" k={np.round(ft['dist'], 4).tolist()}", flush=True)
     print("結果：", save_json(f"calib_{a.size}", {"size": size, "fits": fits}))
-    path = a.out or os.path.join(HERE, "camera_profiles", f"uhd4k_{a.size}.json")
+    path = a.out or profile_path(a.size)
     if not a.out and os.path.exists(path) and load_prof(path).get("f_reliable"):
         print(f"{path} 的 f 已定案，單一姿態的 f 不可靠，不覆寫；點已存在 {OUT_DIR}，要更新主點 / 畸變請用 refit，或用 --out 另存")
         return
@@ -858,19 +973,49 @@ def cmd_pipeline(a):
     size = (prof["width"], prof["height"])
     K = (prof["fx"], prof["fy"], prof["cx"], prof["cy"])
     maps = undistort_maps(*K, prof["dist"], *size)
-    screen = Screen()
-    screen.show(tag_page(screen.w, screen.h, a.side, screen.w // 2, screen.h // 2))
-    screen.pump(0.5)
-    cap = UsbCamera(dev, size[0], size[1], prof["fps"], prof.get("exposure"))._open()
-    if cap is None:
-        raise SystemExit("相機開啟失敗")
+    screen = None
+    if not a.no_screen:
+        screen = Screen()
+        screen.show(tag_page(screen.w, screen.h, a.side, screen.w // 2, screen.h // 2))
+        screen.pump(0.5)
+    exp = a.exposure if a.exposure is not None else prof.get("exposure")
     usb, dec, rmp, t_arr, frames = [], [], [], [], []
-    for i in range(a.frames + 30):
+    if CAMERA == "picam":                               # Y 平面直接是灰階，沒有解碼；量 感測器時間戳 → 取得
+        cam = make_cam(dev, size[0], size[1], prof["fps"], exp)
+        cam.start()
+        last = -1
+        t_end = time.monotonic() + (a.frames + 30) / prof["fps"] * 2 + 5
+        n = 0
+        while n < a.frames + 30 and time.monotonic() < t_end:
+            f, t, seq = cam.latest()
+            if f is None or seq == last:
+                if screen is not None:
+                    cv2.waitKey(1)
+                time.sleep(0.001)
+                continue
+            last = seq
+            t_buf = cam.latest_buf_time()
+            t1 = time.perf_counter()
+            u = cv2.remap(f, maps[0], maps[1], cv2.INTER_LINEAR)
+            t2 = time.perf_counter()
+            if n >= 30:
+                usb.append((t - t_buf) * 1000)
+                dec.append(0.0)
+                rmp.append((t2 - t1) * 1000)
+                t_arr.append(t)
+                frames.append(u)
+            n += 1
+        cam.stop()
+    cap = None if CAMERA == "picam" else make_cam(dev, size[0], size[1], prof["fps"], exp)._open()
+    if cap is None and CAMERA != "picam":
+        raise SystemExit("相機開啟失敗")
+    for i in range(0 if cap is None else a.frames + 30):
         ok, raw = cap.read()
         now = time.monotonic()
         t_buf = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
         t0 = time.perf_counter()
-        g = cv2.imdecode(raw.reshape(-1), cv2.IMREAD_GRAYSCALE)
+        g = (raw.reshape(-1)[0::2].reshape(size[1], size[0]) if CAM_FOURCC == "YUYV"
+             else cv2.imdecode(raw.reshape(-1), cv2.IMREAD_GRAYSCALE))
         t1 = time.perf_counter()
         u = cv2.remap(g, maps[0], maps[1], cv2.INTER_LINEAR)
         t2 = time.perf_counter()
@@ -880,9 +1025,12 @@ def cmd_pipeline(a):
             rmp.append((t2 - t1) * 1000)
             t_arr.append(now)
             frames.append(u)
-        cv2.waitKey(1)
-    cap.release()
-    screen.close()
+        if screen is not None:
+            cv2.waitKey(1)
+    if cap is not None:
+        cap.release()
+    if screen is not None:
+        screen.close()
     out = {"size": size, "fps": float((len(t_arr) - 1) / (t_arr[-1] - t_arr[0])), "buf_to_read_ms": stats_ms(usb),
            "decode_ms": stats_ms(dec), "remap_ms": stats_ms(rmp), "detect": []}
     print(f"{size[0]}x{size[1]} {out['fps']:.1f} fps | 驅動時間戳 → 取得 中位 {out['buf_to_read_ms']['median']:.1f} ms | "
@@ -910,7 +1058,7 @@ def cmd_focal(a):
     mm_px = a.screen_mm / screen.w if a.screen_mm else screen.mm_per_px
     if not mm_px:
         raise SystemExit("讀不到螢幕實體寬度，請用 --screen-mm 指定")
-    cam = UsbCamera(dev, size[0], size[1], prof["fps"], prof.get("exposure"), maps)
+    cam = make_cam(dev, size[0], size[1], prof["fps"], prof.get("exposure"), maps)
     cam.start()
     det = NestedTagDetector(AppConfig())
     edges = []
@@ -932,6 +1080,10 @@ def cmd_focal(a):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--device", help="預設依名稱尋找 UHD4K")
+    ap.add_argument("--camera", default="usb", choices=("usb", "picam"), help="usb：UVC（V4L2）；picam：Pi MIPI 相機（Picamera2）")
+    ap.add_argument("--screen-mm", type=float, help="螢幕顯示區實體寬度 mm（EDID 讀不到時，例如強制 HDMI 後）")
+    ap.add_argument("--fourcc", default="MJPG", choices=("MJPG", "YUYV"),
+                    help="相機格式：MJPG（預設）/ YUYV（未壓縮，直接取灰階；本相機 640x360、640x480 才有 30 fps）")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("latency")
     p.add_argument("--size", default="1280x720")
@@ -949,7 +1101,7 @@ def main():
     p.add_argument("--shifts", type=int, default=4)
     p.add_argument("--multi", action="store_true", help="相機可移動時用：多姿態完整校正")
     p.add_argument("--views", type=int, default=8)
-    p.add_argument("--out", help="校正檔輸出路徑（預設覆寫 camera_profiles/uhd4k_<size>.json）")
+    p.add_argument("--out", help="校正檔輸出路徑（預設覆寫 camera_profiles/uhd4k_<size>.json；--camera picam 為 imx219_<size>.json）")
     p.set_defaults(func=cmd_calib)
     p = sub.add_parser("drift")
     p.add_argument("--size", default="1280x720")
@@ -979,12 +1131,23 @@ def main():
     p.add_argument("--preview", action="store_true", help="同時開 ap_precland 預覽（量預覽對延遲的影響）")
     p.add_argument("--tag-y", type=int, help="tag 中心的螢幕 y（--preview 時移到視窗蓋不到的位置）")
     p.set_defaults(func=cmd_e2e)
+    p = sub.add_parser("ae", help="光照變化（正常 / 平台過曝 / 平台在陰影）下的自動曝光與偵測率")
+    p.add_argument("--profile", required=True)
+    p.add_argument("--phase", type=float, default=8.0, help="每個場景秒數")
+    p.add_argument("--shade", type=float, default=6.0, help="陰影場景光量倍數（晴天陽光 / 陰影約 5~10）")
+    p.add_argument("--sequence", default="ABACABC", help="場景順序 A 正常 / B 平台過曝 / C 平台在陰影")
+    p.add_argument("--side", type=int, default=360)
+    p.add_argument("--port", type=int, default=5793)
+    p.add_argument("--no-tag-ae", action="store_true")
+    p.set_defaults(func=cmd_ae)
     p = sub.add_parser("pipeline")
     p.add_argument("--profile", required=True)
     p.add_argument("--frames", type=int, default=150)
     p.add_argument("--side", type=int, default=900)
     p.add_argument("--threads", type=int, nargs="+", default=[1, 2, 3, 4])
     p.add_argument("--decimates", type=float, nargs="+", default=[2.0, 1.0])
+    p.add_argument("--no-screen", action="store_true", help="不顯示螢幕 tag，直接量相機眼前的場景（機上 / 實體 tag）")
+    p.add_argument("--exposure", type=float, help="手動曝光（100 µs）")
     p.set_defaults(func=cmd_pipeline)
     p = sub.add_parser("refit")
     p.add_argument("--profile", required=True)
@@ -1011,6 +1174,12 @@ def main():
     p.add_argument("--edge-ratio", type=float, default=0.5, help="ID0 偵測邊長 / 圖檔全寬")
     p.set_defaults(func=cmd_grid)
     a = ap.parse_args()
+    global CAM_FOURCC, CAMERA, SCREEN_MM
+    CAM_FOURCC = a.fourcc
+    CAMERA = a.camera
+    SCREEN_MM = a.screen_mm or 0.0
+    if CAMERA == "picam" and getattr(a, "size", None) == "1280x720":   # MIPI 預設 4:3 全視角
+        a.size = "1280x960"
     a.func(a)
 
 
