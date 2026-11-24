@@ -27,6 +27,7 @@ ArduPilot 視覺導引 Precision Landing — companion 觀測節點（參考 PX4
   python3 ap_precland.py --mode sim --sim-auto            # 自動起飛 + 精準降落 + 誤差報告
   python3 ap_precland.py --mode real --tag-sizes 0:0.75,1:0.15,2:0.03   # USB 相機 + /dev/ttyACM0
   python3 ap_precland.py --mode real --conn /dev/ttyACM0 --rtsp rtsp://...
+  python3 ap_precland.py --mode real --conn uart          # Pi 5 GPIO14/15（/dev/ttyAMA0）→ 飛控 TELEM3，921600
   加 --preview 顯示辨識畫面（十字線 + tag）；q 只關視窗，kill -USR1 <pid> 開 / 關，都不影響送 LANDING_TARGET
 """
 
@@ -92,6 +93,9 @@ class AppConfig:
     cam_ae_mode: str = "short"             # MIPI 自動曝光：short（先加增益、少拖影）| normal | long
     cam_metering: str = "centre"           # MIPI 測光：centre | spot | matrix
     tag_ae: bool = True                    # MIPI：依 tag 本身亮度微調曝光補償（陽光下白色平台過曝 / 平台在陰影）
+    cam_min_fps: Optional[float] = None    # MIPI：太暗時（增益已到上限）允許降到此幀率以加長曝光；None = 固定 cam_fps
+    dark_stretch: bool = True              # 畫面偏暗（亮處 < dark_white_level）時偵測前先拉伸對比
+    dark_white_level: float = 160.0
     udp_port: int = 5600
     video_latency_s: float = 0.0           # 拍攝時間 = 取得時間 - 此值（sim 由真值估測）
     plnd_lag_s: float = 0.0                # 校正檔實測的 拍攝 → 飛控收到；real 啟動時與飛控 PLND_LAG 比對
@@ -116,7 +120,7 @@ class AppConfig:
     hamming_bits: int = 1                  # 48h12 用 2 bits 需 ~4.5 GB 記憶體；1 bit 約 150 MB
 
     # MAVLink
-    conn: str = "auto"                     # auto：/dev/serial/by-id/usb-ArduPilot_*-if00（重新連線後名稱不變），找不到才用 /dev/ttyACM*
+    conn: str = "auto"                     # auto：飛控 USB（by-id if00，重新連線後名稱不變）→ /dev/ttyACM* → GPIO UART（/dev/ttyAMA0）；uart：只用 GPIO UART
     baud: int = 921600
     source_system: int = 255
     source_component: int = 191            # MAV_COMP_ID_ONBOARD_COMPUTER
@@ -522,8 +526,9 @@ class PiCamera:
 
     def __init__(self, width: int = 1280, height: int = 960, fps: int = 30, exposure: Optional[float] = None,
                  remap=None, index: int = 0, sensor_size: Optional[Tuple[int, int]] = None,
-                 ae_mode: str = "short", metering: str = "centre"):
+                 ae_mode: str = "short", metering: str = "centre", min_fps: Optional[float] = None):
         self.device = f"picam{index}"
+        self.min_fps = min_fps if (min_fps and min_fps < fps) else None
         self.ae_mode, self.metering = ae_mode, metering
         self._ev, self._ev_req = 0.0, 0.0              # 曝光補償（EV）：TagExposure 由主迴圈要求，相機執行緒套用
         self.index, self.width, self.height, self.fps = index, width, height, fps
@@ -581,7 +586,8 @@ class PiCamera:
             m = max(modes, key=lambda m: (m["crop_limits"][2] * m["crop_limits"][3], -m["size"][0]))
             sensor = tuple(m["size"])
         dur = int(round(1e6 / self.fps))
-        ctrl = {"FrameDurationLimits": (dur, dur)}
+        # min_fps：AE 在增益到頂時可把幀時間拉長到 1/min_fps（曝光更長，延遲與拖影也增加）
+        ctrl = {"FrameDurationLimits": (dur, int(round(1e6 / self.min_fps)) if self.min_fps and self.exposure is None else dur)}
         if self.exposure is not None:
             ctrl["ExposureTime"] = int(self.exposure * 100)
         else:
@@ -600,8 +606,8 @@ class PiCamera:
             cam.close()
             return None
         cam.start()
-        log.info("相機 %s（%s，感測器 %dx%d）：%dx%d@%d YUV420 灰階，曝光 %s", self.device, model or "?", *sensor,
-                 self.width, self.height, self.fps,
+        log.info("相機 %s（%s，感測器 %dx%d）：%dx%d@%s YUV420 灰階，曝光 %s", self.device, model or "?", *sensor,
+                 self.width, self.height, self.fps if not self.min_fps else f"{self.fps}（暗時最低 {self.min_fps:g}）",
                  f"自動（{self.ae_mode}，測光 {self.metering}）" if self.exposure is None else f"{self.exposure * 0.1:.1f} ms")
         return cam
 
@@ -777,6 +783,7 @@ class TagMeas:
     detect_ms: float = math.nan
     corners: Optional[np.ndarray] = None   # 採用的 tag 四個角點（px）
     weak_corners: Optional[np.ndarray] = None   # 沒有採用時：ID 正確但 margin 不足（太暗 / 過曝）的最大候選，只給曝光調整用
+    stretch: float = 1.0                   # 偵測前的對比拉伸倍數（1 = 沒拉伸）
 
 
 def make_detector(cfg: AppConfig):
@@ -802,11 +809,25 @@ class NestedTagDetector:
         self.cfg = cfg
         self.det = make_detector(cfg)
 
+    def _stretch(self, gray: np.ndarray) -> Tuple[np.ndarray, float]:
+        """暗畫面：最暗 1% → 0、最亮 0.5% → 255。decision margin 是絕對亮度單位，
+        曝光 / 增益到頂時 tag 雖然清楚，margin 也會低於門檻而被拒絕；拉伸只改亮度、不改幾何（約 1 ms）"""
+        import cv2
+        lo, hi = np.percentile(gray[::8, ::8], (1, 99.5))
+        if hi >= self.cfg.dark_white_level or hi - lo < 8:
+            return gray, 1.0
+        k = 255.0 / (hi - lo)
+        lut = np.clip((np.arange(256, dtype=np.float32) - lo) * k, 0, 255).astype(np.uint8)
+        return cv2.LUT(gray, lut), float(k)
+
     def detect(self, gray: np.ndarray, K: Tuple[float, float, float, float]) -> TagMeas:
         t0 = time.perf_counter()
+        k = 1.0
+        if self.cfg.dark_stretch:
+            gray, k = self._stretch(gray)
         # tag_size = 1 → pose_t 再乘上該 ID 的實際尺寸（平移與 tag 尺寸成正比）
         res = self.det.detect(gray, estimate_tag_pose=True, camera_params=K, tag_size=1.0)
-        m = TagMeas(detect_ms=(time.perf_counter() - t0) * 1000.0)
+        m = TagMeas(detect_ms=(time.perf_counter() - t0) * 1000.0, stretch=k)
         good, weak = [], []
         for r in res:
             if r.tag_id not in self.cfg.tag_sizes:
@@ -1022,13 +1043,17 @@ class MavLink:
         for mid, hz in rates.items():
             self.command_long(M.MAV_CMD_SET_MESSAGE_INTERVAL, mid, 1e6 / hz)
 
+    UART_DEV = "/dev/ttyAMA0"                             # Pi 5 dtparam=uart0=on：GPIO14 TX / GPIO15 RX
+
     @property
     def is_serial(self) -> bool:
-        return self.cfg.conn == "auto" or self.cfg.conn.startswith("/dev/")
+        return self.cfg.conn in ("auto", "uart") or self.cfg.conn.startswith("/dev/")
 
     def serial_path(self) -> Optional[str]:
         """auto：用 by-id 路徑。飛控重開時若舊的 ttyACM0 還開著，新裝置會變成 ttyACM1 / 2，by-id 則固定指到正確節點。
         飛控重開時會先以 bootloader（產品名 *-BL）出現幾秒：不能開它，寫入資料可能讓飛控停在 bootloader"""
+        if self.cfg.conn == "uart":
+            return self.UART_DEV if os.path.exists(self.UART_DEV) else None
         if self.cfg.conn != "auto":
             return self.cfg.conn if os.path.exists(self.cfg.conn) else None
         import glob
@@ -1039,7 +1064,9 @@ class MavLink:
         if ids:                                          # 只有 bootloader：等主韌體起來
             return None
         found = sorted(glob.glob("/dev/ttyACM*"))
-        return found[0] if found else None
+        if found:
+            return found[0]
+        return self.UART_DEV if os.path.exists(self.UART_DEV) else None    # 沒接 USB：走 GPIO UART（TELEM）
 
     def _open_wait(self, timeout: float):
         """序列埠還沒出現（飛控比 companion 晚開機 / 正在重開）時等待，不要直接結束"""
@@ -1083,7 +1110,7 @@ class MavLink:
                         pass
         if now - self._link_warn_t >= 5.0:
             self._link_warn_t = now
-            log.error("飛控連線中斷 %.0f s（%s 沒有 heartbeat）：LANDING_TARGET 送不到飛控。檢查 USB 線與飛控供電",
+            log.error("飛控連線中斷 %.0f s（%s 沒有 heartbeat）：LANDING_TARGET 送不到飛控。檢查連線（USB 線 / UART TX↔RX 對調、GND、飛控 SERIALn 鮑率）與飛控供電",
                       now - self.last_hb_t, self.cfg.conn)
         self._reopen_serial(now)
 
@@ -1456,7 +1483,7 @@ class FrameLogger:
         self.path = os.path.join(cfg.log_dir, datetime.datetime.now().strftime("plnd_%Y%m%d_%H%M%S.csv"))
         self.columns = (
             ["影像ID", "影像積壓_s", "取得時間_s", "拍攝時間_s", "飛控時間_s", "模式", "解鎖", "落地狀態", "自動階段"]
-            + ["曝光_ms", "增益", "EV", "tag黑_p5", "tag白_p95", "中央飽和比例"]
+            + ["曝光_ms", "增益", "EV", "tag黑_p5", "tag白_p95", "中央飽和比例", "對比拉伸"]
             + ["偵測", "使用ID", "偵測到ID", "像素u", "像素v", "tag邊長_px", "decision_margin", "偵測耗時_ms"]
             + _cols("相機", ["x_m", "y_m", "z_m"])
             + ["送出", "送出frame", "送出x_m", "送出y_m", "送出z_m", "送出距離_m", "處理延遲_ms"]
@@ -1601,7 +1628,7 @@ class PrecisionLandApp:
                     raise SystemExit("有畸變係數但沒有 fx（請用 --cam-profile）")
                 remap = undistort_maps(cfg.fx, cfg.fy or cfg.fx, cfg.cx, cfg.cy, cfg.cam_dist, cfg.cam_width, cfg.cam_height)
             self.cam = PiCamera(cfg.cam_width, cfg.cam_height, cfg.cam_fps, cfg.cam_exposure, remap,
-                                ae_mode=cfg.cam_ae_mode, metering=cfg.cam_metering)
+                                ae_mode=cfg.cam_ae_mode, metering=cfg.cam_metering, min_fps=cfg.cam_min_fps)
         else:
             if not cfg.rtsp_url:
                 raise SystemExit("real 模式需指定 --cam-profile（USB 相機）或 --rtsp URL")
@@ -1722,6 +1749,7 @@ class PrecisionLandApp:
                 self.stats["max_backlog_s"] = max(self.stats.get("max_backlog_s", 0.0), backlog)
                 row = self._row_base(seq, t_arr, t_cap, det)
                 row["影像積壓_s"] = backlog
+                row["對比拉伸"] = det.stretch
                 if hasattr(self.cam, "exposure_info"):
                     row.update(self.cam.exposure_info())
                 if self.tag_ae is not None:
@@ -1893,7 +1921,8 @@ class PrecisionLandApp:
 def build_config_from_args(argv=None) -> AppConfig:
     p = argparse.ArgumentParser(description="ArduPilot AprilTag precision landing（LANDING_TARGET）")
     p.add_argument("--mode", choices=("real", "sim"), default="real")
-    p.add_argument("--conn", help="MAVLink 連線（real 預設 auto：/dev/serial/by-id/usb-ArduPilot_*-if00；sim 預設 tcp:127.0.0.1:5762＝SITL SERIAL1 直連，不經 MAVProxy（經 MAVProxy 轉送會增加延遲 / 抖動，且 MAVProxy 會覆寫串流頻率））")
+    p.add_argument("--conn", help="MAVLink 連線（real 預設 auto：飛控 USB /dev/serial/by-id/usb-ArduPilot_*-if00，沒接 USB 時用 GPIO UART /dev/ttyAMA0；"
+                                  "uart：只用 GPIO UART（Pi 5 GPIO14/15 → 飛控 TELEM，--baud 預設 921600）；sim 預設 tcp:127.0.0.1:5762＝SITL SERIAL1 直連，不經 MAVProxy（經 MAVProxy 轉送會增加延遲 / 抖動，且 MAVProxy 會覆寫串流頻率））")
     p.add_argument("--baud", type=int)
     p.add_argument("--rtsp", help="real：RTSP URL")
     p.add_argument("--camera", choices=("udp", "rtsp", "device", "picam"))
@@ -1906,6 +1935,9 @@ def build_config_from_args(argv=None) -> AppConfig:
                    help="MIPI 自動曝光模式（預設 short：亮度不足時先加增益，曝光時間短、拖影少）")
     p.add_argument("--metering", choices=("centre", "spot", "matrix"), help="MIPI 測光（預設 centre）")
     p.add_argument("--no-tag-ae", action="store_true", help="MIPI：關閉依 tag 亮度調整曝光補償（EV）")
+    p.add_argument("--min-fps", type=float, help="MIPI：太暗時允許降到此幀率加長曝光（例如 30：曝光上限 16.6 → 33 ms，"
+                                                 "延遲約 +8 ms、拖影加倍）；預設固定幀率")
+    p.add_argument("--no-dark-stretch", action="store_true", help="關閉暗畫面的對比拉伸")
     p.add_argument("--cam-yaw", type=float, default=0.0,
                    help="下視相機安裝方向：影像上方相對機頭的順時針角度 deg（0 = 影像上方朝機頭）")
     p.add_argument("--tag-sizes", help="實際 tag 邊長 m，例如 0:0.75,1:0.15,2:0.03（要以尺實量印出來的 tag）")
@@ -1942,6 +1974,7 @@ def build_config_from_args(argv=None) -> AppConfig:
     if a.tag_sizes:
         cfg = replace(cfg, tag_sizes={int(k): float(v) for k, v in (x.split(":") for x in a.tag_sizes.split(","))})
     upd = {"device": a.device, "cam_exposure": a.exposure, "cam_ae_mode": a.ae_mode, "cam_metering": a.metering,
+           "cam_min_fps": a.min_fps,
            "conn": a.conn, "baud": a.baud, "rtsp_url": a.rtsp, "camera_source": a.camera, "udp_port": a.udp_port,
            "fov_horizontal_deg": a.fov_h, "fx": a.fx, "fy": a.fy, "cx": a.cx, "cy": a.cy,
            "video_latency_s": a.video_latency, "send_frame": a.frame, "quad_decimate": a.decimate, "nthreads": a.nthreads,
@@ -1957,6 +1990,8 @@ def build_config_from_args(argv=None) -> AppConfig:
         cfg = replace(cfg, show_preview=True)
     if a.no_tag_ae:
         cfg = replace(cfg, tag_ae=False)
+    if a.no_dark_stretch:
+        cfg = replace(cfg, dark_stretch=False)
     if a.sim_auto:
         if cfg.mode != "sim":
             raise SystemExit("--sim-auto 只能在 --mode sim 使用")

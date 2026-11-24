@@ -5,6 +5,7 @@
 # 用法：  ./fc_bridge.sh                    # 地面站用 TCP 連 <Pi IP>:5760
 #         ./fc_bridge.sh 192.168.0.202      # 另外主動送 UDP 到該電腦 :14550（Mission Planner / QGC 自動連上）
 # 環境變數：BRIDGE_PORT=if02|if00   TCP_PORT=5760   UDP_PORT=14550   BAUD=115200
+#         BRIDGE_DEV=/dev/ttyAMA2 BAUD=921600：不用 USB，改走 Pi 另一組 UART 接飛控 TELEM1/2（README 5.3）
 set -u
 IFACE="${BRIDGE_PORT:-if02}"
 TCP_PORT="${TCP_PORT:-5760}"
@@ -16,13 +17,16 @@ STATE="$HOME/.fc_bridge"
 mkdir -p "$STATE"
 
 # 飛控重開時會先以 bootloader（*-BL_*）出現幾秒：不要開它，寫入資料可能讓飛控停在 bootloader
-find_dev() { ls /dev/serial/by-id/usb-ArduPilot_*-"$IFACE" 2>/dev/null | grep -v -- '-BL_' | head -1; }
+find_dev() {
+    if [ -n "${BRIDGE_DEV:-}" ]; then [ -e "$BRIDGE_DEV" ] && echo "$BRIDGE_DEV"; return; fi
+    ls /dev/serial/by-id/usb-ArduPilot_*-"$IFACE" 2>/dev/null | grep -v -- '-BL_' | head -1
+}
 
 trap 'echo "結束"; kill 0; exit 0' INT TERM
 while true; do
     DEV="$(find_dev)"
     if [ -z "$DEV" ]; then
-        echo "$(date +%T) 等待飛控 USB（$IFACE）…"
+        echo "$(date +%T) 等待飛控 ${BRIDGE_DEV:-USB（$IFACE）}…"
         sleep 2
         continue
     fi
