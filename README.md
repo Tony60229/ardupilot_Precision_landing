@@ -160,7 +160,7 @@ python3 plnd_batch.py --runs 5 --param PSC_NE_POS_P=1.0 --tag cmp # 臨時覆寫
 python3 ap_precland.py --mode real --tag-sizes 0:0.75,1:0.15,2:0.03 --cam-yaw 0
 ```
 
-real 模式預設 USB 相機（`camera_profiles/uhd4k_1280x720.json`）與 `/dev/ttyACM0` 921600，只送 `LANDING_TARGET`，不解鎖、不切模式、不改飛控參數；由飛手切 LAND / RTL。
+real 模式預設 USB 相機（`camera_profiles/uhd4k_1280x720.json`）與飛控 USB（`/dev/serial/by-id/usb-ArduPilot_*-if00`，找不到才用 `/dev/ttyACM*`，再沒有才用 GPIO UART `/dev/ttyAMA0`，見 5.3）921600，只送 `LANDING_TARGET`，不解鎖、不切模式、不改飛控參數；由飛手切 LAND / RTL。
 其他選項：`--cam-profile`、`--rtsp`（改用 RTSP）、`--conn`、`--sysid`（飛機 `SYSID_THISMAV` 不是 1 時）、`--nthreads`。
 
 啟動時會檢查並在 log 警告：`PLND_TYPE`、`PLND_LAG` 與校正檔差超過 0.02 s、`PLND_CAM_POS` 全為 0、未指定 `--tag-sizes`。
@@ -249,6 +249,261 @@ tag 不在畫面中央時，滾動快門會造成 ±16 ms 差異。飛控不看 
 
 **偵測結果的限制：** 全部在室內、靜止、高對比螢幕上測得，沒有動態模糊、戶外強光、陰影或反光，實飛的最遠偵測距離一定較短。
 理論高度上限（ID0 0.75 m、14.7 px）約 39 m 只是像素換算，不是可用距離。
+
+## 5.1 Raspberry Pi 5
+
+與 Orin 同一套程式，不需要改程式碼。專案放在 `~/Workspaces/ardupilot_Precision_landing`，venv 在 `~/Workspaces/.venv_auto_land`。
+
+```bash
+sudo apt install -y cmake build-essential python3-dev       # pupil-apriltags 要從原始碼編譯（約 35 s）
+python3 -m venv ~/Workspaces/.venv_auto_land && . ~/Workspaces/.venv_auto_land/bin/activate
+pip install -r requirements-pi5.txt
+python3 ap_precland.py --mode real --tag-sizes <實量值> --preview      # 飛控 USB 自動尋找（by-id）
+```
+
+- 飛控接 GPIO UART 時改用 `--conn /dev/ttyAMA0 --baud 921600`，並先用 `raspi-config` 開 UART、關 serial console
+- SSH 登入開預覽：`DISPLAY=:0`（桌面是 Wayland，經 Xwayland 顯示，不需要 XAUTHORITY）
+- AprilTag 函式庫偶爾印 `Error, more than one new minima found`：姿態解算遇到兩個可能解，函式庫仍回傳其中一個；90 s 內約 60 次，偵測率不受影響，對距離精度的影響尚未量過
+
+實測（Pi 5 16 GB，1280x720 實體 tag，假飛控，預設 decimate 2、2 執行緒）：
+
+| 項目 | Pi 5 | Orin 15W |
+|---|---|---|
+| 相機 / USB 傳輸 / 解碼 | 30.0 fps / 32.2 ms / 6.5 ms | 30.1 fps / 32 ms / 6.4 ms |
+| 去畸變 | 1.8 ms | 3.1 ms |
+| AprilTag 1 / 2 / 3 / 4 執行緒 | 19.8 / 12.8 / 10.4 / 11.5 ms | 2 執行緒 12–16 ms |
+| 取得 → 送出（90 s，2798 幀偵測 2794） | 中位 20.0、p95 22.2 ms，30.0 Hz，CPU 約 1 核 | 中位 23 ms |
+| 開預覽 | 中位 20.8、p95 26.9 ms，29.9 Hz | |
+| 另外 2 核滿載 | 中位 23.3、p95 31.7 ms，29.9 Hz | |
+| 另外 3 核滿載 + 預覽（4 核全滿） | 中位 50.0、p95 79.6 ms，28.6 Hz | |
+
+溫度 49–60 °C，`get_throttled=0x0`（沒有降頻）。算力足夠，維持預設設定；`PLND_LAG` 沿用 0.05（相機與處理時間和 Orin 相同或更短）。
+機上若還有其他重負載程式，要讓本程式保有至少 1 個空閒核心。
+
+**Pi 5 螢幕測試（相機距螢幕 361 mm，螢幕 59.9 Hz）：**
+
+| 項目 | 結果 |
+|---|---|
+| 焦距 | f = 748.1（校正檔 746.0，差 0.3%，在 EDID 螢幕寬度誤差內）→ 沿用 `uhd4k_1280x720.json` |
+| 螢幕 → 解出 ArUco，格式比較（3 輪 x 60） | MJPG 1280x720 中位 100–102 ms；MJPG 640x360 98–100 ms；YUYV 640x360 灰階 99–103 ms → 無差異，維持 MJPG 1280x720 |
+| 同上，曝光比較（2 輪 x 60） | 自動 98–101 ms；10 ms（`--exposure 100`）82–83 ms；5 ms（`--exposure 50`）72–80 ms |
+| 螢幕 → 飛控收到（假飛控，2 輪 x 60） | 自動曝光中位 108–109 ms；曝光 10 ms 95–100 ms；60/60，29.5–29.9 Hz |
+
+- 相機最高 30 fps（所有解析度），USB 2.0。延遲主要在相機內部與 30 fps 傳輸，改灰階（YUYV）或降解析度都不會變快，只會損失精度
+- 能降延遲的是曝光：短曝光同時減少動態模糊。太暗時 AprilTag 會因 margin 不足被拒絕，固定曝光要在現場光線下確認（見 `--exposure`）
+- `PLND_LAG` 維持 0.05：Pi 比 Orin 快 4–13 ms，在推算誤差內。接上飛控後串列埠來回延遲另外量
+- YUYV 支援：`cam_test.py --fourcc YUYV ...`（`UsbCamera(fourcc="YUYV")`），只有 640x360 / 640x480 有 30 fps
+
+**Pi 5 + 飛控（AcctonGodwit GA1，ArduCopter 重刷後）：**
+
+| 項目 | 結果 |
+|---|---|
+| 參數 / 健康 | `PLND_ENABLED=1`、`PLND_TYPE=1`、`PLND_LAG=0.05`、`PLND_CAM_POS=(0.2, 0, 0.04)`；vision position healthy（Bad Vision Position 消失） |
+| Pi ↔ 飛控 USB 來回（TIMESYNC 200 次） | 中位 2.9 ms、max 5.8 ms（單程約 1.5 ms，不影響 `PLND_LAG`） |
+| 飛控是否收到 | 飛控回報 `PrecLand: Target Found` / `Init Complete` |
+| 螢幕 tag 實測距離 | z = 0.360 m（尺量 0.361 m），標準差 0.07 mm |
+| 完整流程 5 分鐘（飛控接電源模組，USB 相機 + 真飛控 + 螢幕 tag） | 8940 幀全部偵測、全部送出（29.8 fps）；取得 → 送出中位 17.8 ms、p95 22.6 ms、max 26.6 ms；z = 0.361 m（標準差 0.18 mm）；每幀都有飛控姿態；飛控 0 次斷線、USB 0 次斷線、Pi 無降頻（throttled=0x0） |
+
+**飛控斷線處理：** 序列埠斷線時 pymavlink 寫入不報錯，所以用 heartbeat 判斷：3 s 沒收到就印 ERROR（每 5 s 重複）、狀態列顯示「飛控斷線」、
+預覽顯示 `FC LINK LOST`、不計入送出，並每 2 s 重新開啟序列埠。real 預設 `--conn auto` 用 `/dev/serial/by-id/usb-ArduPilot_*-if00`：
+飛控重開時若舊的 `ttyACM0` 還開著，新裝置會變成 `ttyACM1/2`，固定寫 `/dev/ttyACM0` 會永遠連不回來。
+實測（USB 取消授權 6 s）：3 s 後報錯，恢復後 1 s 內重新連上、重新要求資料串流。啟動時飛控還沒出現會等待 60 s，不會直接結束。
+
+**Pi 5 供電：** 3 A 電源時 Pi 5 的 USB 合計只供 600 mA（`/proc/device-tree/chosen/power/max_current` = 3000）。
+相機申報 500 mA，飛控主韌體加周邊會超過上限。實測：飛控只靠 USB 供電時，相機一開始串流飛控就斷電（開相機 → 1 s 內斷線，
+關相機 2 s 後重新開機；不是每次都發生）。飛控要由電池 / 電源模組供電，USB 只當資料線；或改用 5 A 電源。啟動時偵測到飛控只靠 USB 供電會警告。
+飛控改接電源模組後（`POWER_STATUS` BRICK_VALID），相機 + 飛控連跑 5 分鐘沒有任何斷線（見上表）。
+飛控重開時會先以 bootloader（by-id 名稱含 `-BL_`）出現幾秒，auto 與 `fc_bridge.sh` 都會跳過它，等主韌體起來才連。
+
+**網路數傳（地面站經 Pi 連飛控）：** 飛控 USB 有兩個序列埠，`ap_precland` 用 `if00`，[fc_bridge.sh](fc_bridge.sh) 用 MAVProxy 把 `if02` 轉到網路，
+兩者互不干擾、不增加降落延遲（需 `pip install --user --break-system-packages MAVProxy`）。
+
+```bash
+./fc_bridge.sh                  # 地面站 TCP 連 <Pi IP>:5760（一次一個連線）
+./fc_bridge.sh 192.168.0.202    # 另外主動送 UDP 到該電腦 :14550
+```
+
+實測（Orin 經區網當地面站）：0.5 s 連上；1147 筆參數 23 s 讀完；ATTITUDE 等串流 10 Hz；網路來回中位 6 ms、max 10–42 ms；
+飛控重開後自動重新連上（飛控 USB 消失時 MAVProxy 不會自己結束，`fc_bridge.sh` 偵測到裝置消失就重啟它）。
+同一條 USB 上的兩個序列埠互不影響；「數傳和降落其中一邊斷線」實測是飛控只靠 USB 供電、相機一開就斷電重開，兩邊同時斷。
+斷電重開後飛控可能停在 bootloader（`GA1-BL`），要重新插拔，所以實測前飛控一定要接電源模組。數傳沒有驗證，同一網段的人都能控制飛控，只在自己的區網使用。
+
+## 5.2 Pi MIPI 相機（IMX219，Camera Module v2 感測器）
+
+`ap_precland.py` 新增 `PiCamera`（Picamera2）。沒接 USB 相機（UHD4K）、有 IMX219 時，real 模式**自動**使用
+`camera_profiles/imx219_1280x960.json`，指令不用改；也可明確指定 `--cam-profile camera_profiles/imx219_1280x960.json`。
+
+```bash
+rpicam-hello -t 0                                                       # 先確認相機畫面
+python3 ap_precland.py --mode real --tag-sizes <實量值> --preview         # 用系統 python3（Picamera2 只有 apt 套件）
+python3 cam_test.py --camera picam --screen-mm 598 latency --fps 60 --sweep   # cam_test 所有指令前加 --camera picam
+```
+
+- Picamera2 只有系統套件（`python3-picamera2`，Pi OS 內建）。venv 要用就重建成 `python3 -m venv --system-site-packages`
+- 感測器固定用 1640x1232（2x2 binning、全視角，最高 81 fps），ISP 縮到 1280x960，取 YUV420 的 Y 平面當灰階：**不用解碼**
+- 輸出要維持 4:3；16:9 會被裁切、視角變小（`cam_test.py --camera picam` 的 `--size` 預設已改為 1280x960）
+- `--exposure` 單位同 USB（100 µs，`50` = 5 ms）；手動曝光時增益仍自動調整。**實飛用預設的自動曝光**（見下方「自動曝光」）
+- 輸出色彩空間用 sYCC（Y 全範圍 0~255）；Picamera2 video 預設 Rec709 只有 16~235，白色最高 235、過曝判斷會失效
+- 強制 HDMI（`video=HDMI-A-1:...D`）後螢幕沒有 EDID 寬度，`cam_test.py` 要加 `--screen-mm 598`
+- 校正需要 scipy：`python3 -m pip install --user --break-system-packages scipy`
+
+**實測（Pi 5，相機距螢幕 336 mm，螢幕 59.9 Hz）：**
+
+| 項目 | 結果 |
+|---|---|
+| 內參（1280x960） | **f = 1017**（實拍 nested tag 定案，見下方；舊值 1008 由螢幕 336 mm 推得），主點 (644.1, 493.9)，RMS 0.174 px，32 視角 |
+| 視角 | 含畸變 水平 63.0°、垂直 49.3°、對角 74.9°（官方 62.2° x 48.8°，差約 1%）；純針孔換算 64.4° x 50.5° |
+| 畸變 | 不校正 1.88 px RMS → 校正後 0.17 px（k1 0.241、k2 −0.678、k3 0.586） |
+| 水平定位（grid，8 點在畫面內） | 1 m 高約 5.0 mm RMS（最大 6.4 mm），高度方向 0.22% |
+| 螢幕 → 解出 ArUco，1280x960（各 60 次） | 30 fps：自動 65 ms、曝光 5 ms 54 ms；**60 fps：自動 55 ms、5 ms 44 ms、2 ms 43 ms**。解析度無差異（USB UHD4K 約 100 ms） |
+| 各階段 | 感測器時間戳 → 取得 14.5 ms（含讀出約 11.5 ms）、解碼 0、去畸變 1.9 ms、AprilTag 2 / 3 執行緒 12.7 / 10.3 ms |
+| 螢幕 → 飛控收到（假飛控，各 80 次） | 3 執行緒：曝光 5 ms **70.7 ms**、自動 77.8 ms；2 執行緒：74.5 / 84.3 ms（USB UHD4K 95~108 ms） |
+| 完整程式 60 s（預設校正檔自動選用，假飛控） | 處理 46.9 fps、全部送出；取得 → 送出中位 26.6、p95 37.6 ms；z = 0.333 m（尺量 0.336）標準差 0.14 mm |
+| CPU / 溫度 | 3 執行緒約 2.4 核（2 執行緒 2.1 核，但較慢）；62 °C，沒有降頻 |
+
+**焦距定案（實拍 nested tag，2026-11-18）：** 相機朝下對三層 tag（ID 0/1/2 = 17.4 / 3.5 / 0.7 cm），尺量距離 104.7 cm。
+ID0 影像邊長 169.2 px、傾斜 4.5°，240 幀反推 f = 1016.9（標準差 0.25 px）；以 f = 1017 重擬畸變後 ID0 解出 Z = 1.047 m，
+重投影誤差 0.19 → 0.07 px。舊值 1008 算出 1.038 m（短 0.8%）。誤差來源主要是尺量：距離 ±5 mm、邊長 ±1 mm 各約 ±0.5% f。
+官方 62.2° 是含畸變的實際視角，與實測 63.0° 相符；「f ≈ 1059」是用標稱 3.04 mm 焦距換算，實際鏡頭約 2.92 mm。
+ID1 以 3.5 cm 算出 1.031 m（短 1.5%）：與 ID0 的像素邊長比 4.91 推得 ID1 實際約 3.54 cm，建議用游標卡尺重量 ID1、ID2。
+ID2 在 1 m 只有約 7 px（低於 `tag_min_px` 12），約 0.6 m 以下才會用到。
+複測：相機對準已知尺寸 tag、以尺量距離比對 CSV 的 z（z 與 f 成正比：f_新 = f × 尺量 / z）；換 f 要用 `refit` 重擬畸變。
+影響範圍：水平位置 = tag 實際邊長 × 像素偏移 / tag 像素邊長，**與 f 無關**；只有算出的高度 Z 與 f 成正比（1% → 1 m 高差 1 cm）。
+
+**自動曝光（實飛）：** 相機自己的 AE / AGC 一直開著（`--ae-mode short`：亮度不足時先加增益、曝光短拖影少；
+60 fps 時曝光上限 16.6 ms），程式再依 **tag 本身的亮度** 調曝光補償（EV，−2 ~ +3），避免整體測光被周圍影響：
+
+- 看到 tag（或 ID 正確但對比不足、margin < 30 而沒採用）：tag 範圍內白色 p95 ≥ 245（陽光直射白色平台、過曝）→ EV 降；< 150（平台在陰影）→ EV 升
+- 沒看到 tag 但畫面中央 > 15% 飽和（還認不出的過曝平台）→ EV 降；1.5 s 沒看到 tag 且中央不飽和 → EV 慢慢回 0
+- 每 0.3 s 最多調 1/3 EV，等 AE 收斂、不振盪。`--no-tag-ae` 關閉；每幀的 曝光_ms / 增益 / EV / tag 白黑亮度寫在 CSV
+
+螢幕模擬光照（`cam_test.py --camera picam --screen-mm 598 ae --profile camera_profiles/imx219_1280x960.json`，
+A 正常 / B 只有白色平台亮、周圍全黑 / C 平台在陰影（光量 1/6）、周圍全白，每段 8 s，順序 ABACABC）：
+
+| | 陰影 C 的偵測率（2 s 後） | 總偵測率 |
+|---|---|---|
+| 只用相機 AE（`--no-tag-ae`） | 0%（tag 有找到，但對比不足 margin 10 被拒絕） | 69~70% |
+| 加 tag 亮度補償（預設） | 100%（EV 自動升到 +1.65~+2.3，0.5 s 內恢復；陰影 1/12 時約 1.7 s） | **98~99.6%** |
+
+- 過曝方向：強制 EV +3 讓白色飽和，0.3 s 起逐步降到 +1.0（白色 p95 244），偵測全程 100%
+- 限制：螢幕亮度遠低於陽光，B 場景沒有真正過曝；動態模糊、陽光反光、陰影邊界橫過 tag 都要實飛確認，
+  看 CSV 的 EV / tag白_p95 / 偵測欄位
+
+**光線太暗（曝光與增益都到上限）：** 實測約 6.5 lux 的室內昏暗環境，60 fps 下曝光 16.6 ms、增益 9.8 都已到頂，
+EV 補償已經沒有作用；tag 其實看得清楚，但 AprilTag 的 decision margin 是絕對亮度單位，白色只到約 83 時 margin 只有 16（門檻 30）而被拒絕。
+程式預設在畫面偏暗（亮處 p99.5 < 160）時先做對比拉伸（最暗 1% → 0、最亮 0.5% → 255，只改亮度、不改幾何）再偵測：
+
+| 同一昏暗場景（各 10 s） | 偵測率 | margin | 偵測耗時 |
+|---|---|---|---|
+| 不拉伸（`--no-dark-stretch`） | 0%（0/600） | — | 12.3 ms |
+| 對比拉伸（預設，約 x3） | **100%**（506/506，57 fps） | 49.4 | 18.8 ms |
+| 拉伸 + `--min-fps 30`（曝光上限 33 ms） | 100%（30 fps） | 49.8 | 14.7 ms |
+
+- `--min-fps 30`：增益到頂時允許相機降到 30 fps、曝光加長到 33 ms（延遲約 +8 ms、拖影加倍），只在拉伸後仍認不出時才用
+- 暗處增益高、雜訊大，角點會比較抖；夜間 / 室內昏暗降落仍建議在平台加燈或用自發光 / 反光材質的 tag
+- CSV 的 `對比拉伸` 欄位 > 1 代表該幀是靠拉伸偵測的
+
+**`PLND_LAG` = 0.035（USB 為 0.05）：**
+
+| 拍攝 → 飛控收到 | 戶外短曝光 | 室內自動曝光（60 fps 上限 16.6 ms） |
+|---|---|---|
+| 半個曝光時間 | 0.5 ms | 8.3 ms |
+| 畫面中央讀出 → 取得（14.5 − 半個讀出 5.8） | 8.7 ms | 8.7 ms |
+| 取得 → 送出（3 執行緒） | 22.5 ms | 22.5 ms |
+| USB 傳到飛控 | 1.5 ms | 1.5 ms |
+| 合計 | **約 33 ms** | **約 41 ms** |
+
+交叉檢查：e2e 70.7 − 幀相位 8.3 − 半個曝光 2.5 − 螢幕延遲 27 ≈ 33 ms，一致。
+
+**換成 MIPI 相機後飛控要改的參數**（`params/precland_real_imx219.parm`）：
+
+- `PLND_LAG` 0.05 → **0.035**
+- `PLND_CAM_POS_X/Y/Z`：**MIPI 相機鏡頭相對 IMU 的位置重新用尺量**（FRD，m；USB 相機的 0.2 / 0 / 0.04 不適用）
+- `PLND_ORIENT` 25（朝下）不變；其餘 PLND 參數不變。飛控不需要 FOV（送的是機體座標的 3D 位置）
+- **安裝方向**：程式預設「影像上方 = 機頭」。排線方向不同時影像會轉 90° / 180°，用 `--cam-yaw 90 / 180 / 270` 修正；
+  開 `--preview` 把 tag 往機頭方向移，確認 FWD 數值變大、往右移 RIGHT 變大
+- 鏡頭是定焦：0.34 m 處仍可校正與偵測（ArUco / ChArUco / AprilTag 全部解出），更近時的清晰度未量過
+
+## 5.3 飛控連線改用 GPIO UART（Pi 5 → 飛控 TELEM3，不用 USB）
+
+**接線（3.3 V 準位，TX/RX 交叉）：**
+
+| Pi 5 40-pin | 飛控 TELEM3 |
+|---|---|
+| Pin 8（GPIO14 / TXD0） | RX |
+| Pin 10（GPIO15 / RXD0） | TX |
+| Pin 6（GND） | GND |
+
+TELEM3 的 5V 不要接到 Pi。改走 UART 後飛控**不再由 Pi 供電**，一定要接電池 / 電源模組。
+
+**Pi 5 設定**（已完成；`/boot/firmware/config.txt` 備份為 `config.txt.bak_before_uart0`）：
+`config.txt` 的 `[all]` 下加 `dtparam=uart0=on` 後重開 → 出現 `/dev/ttyAMA0`（`pinctrl get 14,15` 顯示 TXD0 / RXD0）。
+開機 console 在 debug 接頭 `ttyAMA10`（`serial0`），不佔用 GPIO UART，`cmdline.txt` 不用改。使用者需在 `dialout` 群組。
+
+**飛控參數（AcctonGodwit GA1：TELEM3 = SERIAL5 / USART2）：**
+
+| 參數 | 值 | 原值 | 說明 |
+|---|---|---|---|
+| `SERIAL5_PROTOCOL` | 2 | 2 | MAVLink2 |
+| `SERIAL5_BAUD` | **921**（921600） | 115 | 降落需要的串流約 4.4 kB/s，921600 下只佔 4.8%；115200 會佔約 38%，每則訊息傳輸時間也多 8 倍 |
+| `BRD_SER5_RTSCTS` | **0** | 2（自動） | 只接 TX/RX，沒有 RTS/CTS，關閉流量控制 |
+
+改 `BRD_SERn_RTSCTS` 後要重開飛控。其他飛控板 TELEM3 不一定是 SERIAL5，要查該板 hwdef 的 UART 對照表。
+
+**執行：**
+```bash
+python3 ap_precland.py --mode real --conn uart --tag-sizes 0:0.174,1:0.0354,2:0.007
+```
+`--conn auto`（預設）：有飛控 USB 先用 USB，沒接 USB 時自動用 `/dev/ttyAMA0`；`--conn uart` 只用 UART。鮑率預設 921600（`--baud`）。
+
+**連線延遲實測（`python3 link_test.py`，同時跑和 ap_precland 相同的資料串流，各 500 次 TIMESYNC 來回）：**
+
+| 連線 | 來回中位 | p95 | p99 | 最大 | 單向估計 | 串流遺失 / 壞封包 |
+|---|---|---|---|---|---|---|
+| USB（if00） | 4.94 ms | 5.35 | 5.95 | 6.38 | 2.5 ms | 0 / 0 |
+| **UART 921600（TELEM3）** | **2.47 ms** | 3.56 | 3.76 | 4.94 | **1.2 ms** | 0 / 0 |
+
+UART 比 USB 快約 1.2 ms（單向），也不受 USB 供電 / 重新枚舉影響。完整程式走 UART 30 s：59.8 fps、1573/1573 幀全部送出，
+飛控回報 `PrecLand: Target Found`；取得 → 送出中位 18.0 ms（p95 27.8）。
+相機端（曝光、讀出、偵測）沒有改變，整體延遲只差這約 1 ms，所以**不需要重做螢幕 e2e 測試**，`PLND_LAG` 維持 0.035。
+
+**UART 連不上 / 被干擾時（例如另一台電腦同時接飛控 USB）：** 先在 Pi 執行 `python3 link_test.py --scan`（只聽不送，逐一試鮑率），依判斷處理：
+
+| 掃描結果 | 原因 | 處理 |
+|---|---|---|
+| 完全沒有資料 | 接線、飛控沒電、該埠不是 MAVLink、Pi UART 沒開 | TX↔RX 交叉、GND；`SERIAL5_PROTOCOL` 2；`dtparam=uart0=on` |
+| 921600 以外的鮑率才解得出 | 飛控參數被改回（例如另一台電腦的地面站寫入整份參數檔） | 程式加 `--baud <該值>`，或把 `SERIAL5_BAUD` 改回 921 |
+| 解得出但完整封包比例低 | 雜訊 / 接地迴路：另一台電腦經 USB、Pi 經 GND 線各自接地，電位不同 | GND 線要接、TX/RX/GND 絞在一起且越短越好、遠離電源線與 ESC；另一台電腦用筆電電池供電；仍不穩就降鮑率（460800 / 115200，兩端一起改） |
+| 正常，但程式仍連不上 | Pi 上另一個程式佔用 `/dev/ttyAMA0` | `fuser -v /dev/ttyAMA0`，關掉重複的 ap_precland / `fc_bridge.sh` |
+
+ap_precland 在 real 模式使用系統 ID 1、元件 ID 191（companion），不會和地面站（255）衝突，也不會遮蔽 GCS 失效保護。地面站若有元件選單，上傳任務請選 1-1（飛控），不要選 1-191（Pi）。
+看到 tag 時 LANDING_TARGET 約 60 Hz、每則約 72 bytes（約 4.3 kB/s），沒有指定目標，飛控會轉送到其他 MAVLink 埠：USB 可忽略，57600 數傳約佔 75%。
+
+**網路數傳：** `fc_bridge.sh` 使用飛控 USB 的第二個埠（if02），不接 USB 就沒有。要同時有數傳，可用 Pi 5 另一組 UART
+（例如 `dtoverlay=uart2-pi5`，GPIO4/5）接飛控 TELEM1 / TELEM2，再執行 `BRIDGE_DEV=/dev/ttyAMA2 BAUD=921600 ./fc_bridge.sh`（飛控該埠也設 MAVLink2、921）。
+
+## 5.4 開機自動啟動（systemd，換電池上下電）
+
+`systemd/precland.service`：Pi 一上電開機就執行
+`python3 ap_precland.py --mode real --conn uart --tag-sizes 0:0.166,1:0.033,2:0.007`（以使用者 `user`、專案資料夾為工作目錄）。
+程式結束或出錯 3 s 後自動重啟（例如飛控比 Pi 晚上電、60 s 沒 heartbeat），不限次數。停止時送 SIGINT（同 Ctrl-C），會寫完紀錄與 Excel。
+
+| 動作 | 指令 |
+|---|---|
+| 安裝 / 改參數後更新 | 編輯 `systemd/precland.service` 的 `ExecStart`，再 `./systemd/install_precland_service.sh` |
+| 狀態 | `systemctl status precland` |
+| 即時輸出 | `journalctl -u precland -f`（本次開機全部：`journalctl -u precland -b`） |
+| 暫時停止（下次開機仍會啟動） | `sudo systemctl stop precland` |
+| 重新啟動 | `sudo systemctl restart precland` |
+| 取消開機啟動 | `sudo systemctl disable --now precland` |
+| 完全移除 | `./systemd/install_precland_service.sh --uninstall` |
+
+實測（2026-11-26）：重開機後約 3 s 啟動、6 s 開始送出；`systemctl stop` 1.7 s 結束並存檔；強制終止後 3 s 自動重啟。
+手動執行 ap_precland / `link_test.py` 前要先 `sudo systemctl stop precland`（相機與 `/dev/ttyAMA0` 同時只能一個程式用）。
+服務加了 `--no-log`：不寫每幀 CSV、不存 Excel。要分析某次飛行時，拿掉 `ExecStart` 的 `--no-log` 再重新安裝。
+每次服務啟動前執行 `systemd/clean_logs.sh`：刪除 `logs/` 內超過 7 天的檔案，總量仍超過 2 GB 就從最舊的刪起（環境變數 `KEEP_DAYS`、`MAX_MB`；不碰子資料夾）。
+記憶體：`pupil_apriltags` 偵測即時影像時 C 層會持續增加記憶體（實測含姿態估測約 9 MB/min，Python 物件穩定在 27 MB，`malloc_trim` 釋放不了）。
+每次上電重新開始，一顆電池的飛行時間只增加數百 MB；16 GB 的 Pi 連續執行約一天才會有問題。直接拔電可能讓最後幾秒資料遺失，極少數情況損壞 SD 卡。
 
 ## 6. 模擬環境備註
 

@@ -1,0 +1,12 @@
+# Raspberry Pi 5（Debian 13 trixie、Python 3.13）實測版本
+# pupil-apriltags 沒有 3.13 / aarch64 wheel，會從原始碼編譯：先 sudo apt install cmake build-essential python3-dev
+# OpenCV 固定 4.x：Orin 上驗證的是 4.8，5.x 模組有重組
+numpy==2.5.4
+opencv-python==4.14.0.94
+pupil-apriltags==1.0.4.post11
+pymavlink==2.4.50
+pyserial==3.5
+openpyxl==3.1.5
+pandas==3.1.1        # 結束時產生 xlsx（沒有也能跑，只輸出 CSV）
+scipy==1.18.1        # cam_test.py 校正用（系統 python3 以 pip --user 安裝，不升級系統 numpy）
+# MIPI 相機（IMX219）：Picamera2 只有系統套件 python3-picamera2（Pi OS 內建），venv 需 --system-site-packages
