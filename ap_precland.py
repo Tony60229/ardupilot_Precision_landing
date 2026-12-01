@@ -133,6 +133,7 @@ class AppConfig:
     show_preview: bool = False
     preview_hz: float = 15.0               # 預覽更新率上限（不影響偵測與送出）
     log_dir: str = os.path.join(HERE, "logs")
+    save_log: bool = True                  # False（--no-log）：不寫每幀 CSV、不存 Excel（開機自動執行時避免塞滿 SD 卡）
     rc_channels_logged: int = 8
     run_timeout_s: float = 0.0             # >0：超過即結束
 
@@ -1479,6 +1480,11 @@ def _cols(prefix, names):
 
 class FrameLogger:
     def __init__(self, cfg: AppConfig):
+        self.enabled = cfg.save_log
+        self.path, self.rows = "", 0
+        if not self.enabled:
+            log.info("不存紀錄（--no-log）：不寫 CSV、不存 Excel")
+            return
         os.makedirs(cfg.log_dir, exist_ok=True)
         self.path = os.path.join(cfg.log_dir, datetime.datetime.now().strftime("plnd_%Y%m%d_%H%M%S.csv"))
         self.columns = (
@@ -1504,6 +1510,8 @@ class FrameLogger:
         log.info("每幀紀錄 → %s", self.path)
 
     def write(self, values: dict) -> None:
+        if not self.enabled:
+            return
         row = []
         for c in self.columns:
             v = values.get(c)
@@ -1519,6 +1527,8 @@ class FrameLogger:
             self.f.flush()
 
     def close(self) -> None:
+        if not self.enabled:
+            return
         self.f.close()
         try:
             import pandas as pd
@@ -1643,7 +1653,7 @@ class PrecisionLandApp:
         self.latency_samples: List[Tuple[float, np.ndarray]] = []
         self.stats = {"frames": 0, "detections": 0, "sent": 0}
         self.meas_err: List[Tuple[float, float, float]] = []   # (真值高度, 水平誤差, 垂直誤差)
-        self._proc_delays: List[float] = []                    # 取得影像 → 送出 LANDING_TARGET（ms）
+        self._proc_delays: deque = deque(maxlen=20000)         # 取得影像 → 送出 LANDING_TARGET（ms）；長時間執行不累積記憶體
         self.preview: Optional[PreviewProcess] = None
         self.preview_on = cfg.show_preview
         self._frame_times = deque(maxlen=30)
@@ -1885,7 +1895,7 @@ class PrecisionLandApp:
                 summary["proc_delay_ms_mean"] = float(np.mean(pdl))
         if self.auto is not None:
             summary["result"] = self.auto.result
-        if self.truth is not None and self.truth.ready:
+        if self.truth is not None and self.truth.ready and self.cfg.save_log:
             try:   # 原始時間序列（離線分析延遲 / PLND_LAG 用）
                 at, av = self.mav.att.snapshot()
                 tt, tv = self.truth.mav.truth.snapshot()
@@ -1906,6 +1916,8 @@ class PrecisionLandApp:
                              lag / 1000.0)
             except Exception as e:  # noqa: BLE001
                 log.warning("raw npz / 延遲估測失敗：%s", e)
+        if not self.cfg.save_log:
+            summary.pop("log_csv", None)
         if self.cfg.result_json:
             with open(self.cfg.result_json, "w", encoding="utf-8") as f:
                 json.dump(summary, f, ensure_ascii=False, indent=1, default=lambda o: o.tolist()
@@ -1953,6 +1965,7 @@ def build_config_from_args(argv=None) -> AppConfig:
     p.add_argument("--preview", action="store_true",
                    help="顯示辨識畫面（十字線、tag、機頭方向）。q 只關視窗；kill -USR1 <pid> 開 / 關；不加此參數就不耗算力")
     p.add_argument("--log-dir")
+    p.add_argument("--no-log", action="store_true", help="不存紀錄：不寫每幀 CSV、不存 Excel（開機自動執行用）")
     p.add_argument("--timeout", type=float, help="整體執行時間上限 s")
     p.add_argument("--sim-auto", action="store_true", help="sim：自動起飛 + 精準降落 + 誤差報告")
     p.add_argument("--takeoff-alt", type=float)
@@ -1992,6 +2005,8 @@ def build_config_from_args(argv=None) -> AppConfig:
         cfg = replace(cfg, tag_ae=False)
     if a.no_dark_stretch:
         cfg = replace(cfg, dark_stretch=False)
+    if a.no_log:
+        cfg = replace(cfg, save_log=False)
     if a.sim_auto:
         if cfg.mode != "sim":
             raise SystemExit("--sim-auto 只能在 --mode sim 使用")
@@ -2003,7 +2018,8 @@ def main(argv=None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.StreamHandler(sys.stdout)])
     cfg = build_config_from_args(argv)
-    os.makedirs(cfg.log_dir, exist_ok=True)
+    if cfg.save_log:
+        os.makedirs(cfg.log_dir, exist_ok=True)
     app = PrecisionLandApp(cfg)
     summary = app.run()
     res = summary.get("result") or {}

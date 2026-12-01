@@ -1,0 +1,26 @@
+# 精準降落開機自動啟動（Pi 5）。安裝 / 移除：./systemd/install_precland_service.sh [--uninstall]
+# --no-log：不寫 CSV / Excel（長時間、反覆上電不塞滿 SD 卡）；要分析時拿掉再重新安裝
+# 換電池上下電：每次開機自動啟動；程式結束或出錯（例如飛控比 Pi 晚上電、60 s 沒 heartbeat）3 s 後自動重啟
+[Unit]
+Description=AprilTag precision landing (ap_precland, UART to FC TELEM3)
+After=dev-ttyAMA0.device
+Wants=dev-ttyAMA0.device
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=user
+WorkingDirectory=/home/user/Workspaces/ardupilot_Precision_landing
+Environment=PYTHONUNBUFFERED=1
+# 啟動前自動清理 logs/（超過 7 天、或總量超過 2 GB 從最舊刪起）；前面的 - 代表清理失敗也照常啟動
+ExecStartPre=-/bin/bash /home/user/Workspaces/ardupilot_Precision_landing/systemd/clean_logs.sh
+ExecStart=/usr/bin/python3 ap_precland.py --mode real --conn uart --tag-sizes 0:0.166,1:0.033,2:0.007 --no-log
+# 停止時送 SIGINT（同 Ctrl-C）：程式會寫完紀錄摘要與 Excel 再結束
+KillSignal=SIGINT
+TimeoutStopSec=30
+Restart=always
+RestartSec=3
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

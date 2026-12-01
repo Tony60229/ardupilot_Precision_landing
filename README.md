@@ -467,8 +467,43 @@ UART 比 USB 快約 1.2 ms（單向），也不受 USB 供電 / 重新枚舉影�
 飛控回報 `PrecLand: Target Found`；取得 → 送出中位 18.0 ms（p95 27.8）。
 相機端（曝光、讀出、偵測）沒有改變，整體延遲只差這約 1 ms，所以**不需要重做螢幕 e2e 測試**，`PLND_LAG` 維持 0.035。
 
+**UART 連不上 / 被干擾時（例如另一台電腦同時接飛控 USB）：** 先在 Pi 執行 `python3 link_test.py --scan`（只聽不送，逐一試鮑率），依判斷處理：
+
+| 掃描結果 | 原因 | 處理 |
+|---|---|---|
+| 完全沒有資料 | 接線、飛控沒電、該埠不是 MAVLink、Pi UART 沒開 | TX↔RX 交叉、GND；`SERIAL5_PROTOCOL` 2；`dtparam=uart0=on` |
+| 921600 以外的鮑率才解得出 | 飛控參數被改回（例如另一台電腦的地面站寫入整份參數檔） | 程式加 `--baud <該值>`，或把 `SERIAL5_BAUD` 改回 921 |
+| 解得出但完整封包比例低 | 雜訊 / 接地迴路：另一台電腦經 USB、Pi 經 GND 線各自接地，電位不同 | GND 線要接、TX/RX/GND 絞在一起且越短越好、遠離電源線與 ESC；另一台電腦用筆電電池供電；仍不穩就降鮑率（460800 / 115200，兩端一起改） |
+| 正常，但程式仍連不上 | Pi 上另一個程式佔用 `/dev/ttyAMA0` | `fuser -v /dev/ttyAMA0`，關掉重複的 ap_precland / `fc_bridge.sh` |
+
+ap_precland 在 real 模式使用系統 ID 1、元件 ID 191（companion），不會和地面站（255）衝突，也不會遮蔽 GCS 失效保護。地面站若有元件選單，上傳任務請選 1-1（飛控），不要選 1-191（Pi）。
+看到 tag 時 LANDING_TARGET 約 60 Hz、每則約 72 bytes（約 4.3 kB/s），沒有指定目標，飛控會轉送到其他 MAVLink 埠：USB 可忽略，57600 數傳約佔 75%。
+
 **網路數傳：** `fc_bridge.sh` 使用飛控 USB 的第二個埠（if02），不接 USB 就沒有。要同時有數傳，可用 Pi 5 另一組 UART
 （例如 `dtoverlay=uart2-pi5`，GPIO4/5）接飛控 TELEM1 / TELEM2，再執行 `BRIDGE_DEV=/dev/ttyAMA2 BAUD=921600 ./fc_bridge.sh`（飛控該埠也設 MAVLink2、921）。
+
+## 5.4 開機自動啟動（systemd，換電池上下電）
+
+`systemd/precland.service`：Pi 一上電開機就執行
+`python3 ap_precland.py --mode real --conn uart --tag-sizes 0:0.166,1:0.033,2:0.007`（以使用者 `user`、專案資料夾為工作目錄）。
+程式結束或出錯 3 s 後自動重啟（例如飛控比 Pi 晚上電、60 s 沒 heartbeat），不限次數。停止時送 SIGINT（同 Ctrl-C），會寫完紀錄與 Excel。
+
+| 動作 | 指令 |
+|---|---|
+| 安裝 / 改參數後更新 | 編輯 `systemd/precland.service` 的 `ExecStart`，再 `./systemd/install_precland_service.sh` |
+| 狀態 | `systemctl status precland` |
+| 即時輸出 | `journalctl -u precland -f`（本次開機全部：`journalctl -u precland -b`） |
+| 暫時停止（下次開機仍會啟動） | `sudo systemctl stop precland` |
+| 重新啟動 | `sudo systemctl restart precland` |
+| 取消開機啟動 | `sudo systemctl disable --now precland` |
+| 完全移除 | `./systemd/install_precland_service.sh --uninstall` |
+
+實測（2026-11-26）：重開機後約 3 s 啟動、6 s 開始送出；`systemctl stop` 1.7 s 結束並存檔；強制終止後 3 s 自動重啟。
+手動執行 ap_precland / `link_test.py` 前要先 `sudo systemctl stop precland`（相機與 `/dev/ttyAMA0` 同時只能一個程式用）。
+服務加了 `--no-log`：不寫每幀 CSV、不存 Excel。要分析某次飛行時，拿掉 `ExecStart` 的 `--no-log` 再重新安裝。
+每次服務啟動前執行 `systemd/clean_logs.sh`：刪除 `logs/` 內超過 7 天的檔案，總量仍超過 2 GB 就從最舊的刪起（環境變數 `KEEP_DAYS`、`MAX_MB`；不碰子資料夾）。
+記憶體：`pupil_apriltags` 偵測即時影像時 C 層會持續增加記憶體（實測含姿態估測約 9 MB/min，Python 物件穩定在 27 MB，`malloc_trim` 釋放不了）。
+每次上電重新開始，一顆電池的飛行時間只增加數百 MB；16 GB 的 Pi 連續執行約一天才會有問題。直接拔電可能讓最後幾秒資料遺失，極少數情況損壞 SD 卡。
 
 ## 6. 模擬環境備註
 
